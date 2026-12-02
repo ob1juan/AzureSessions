@@ -71,11 +71,15 @@ if ($debugEnabled -eq "true") {
 
 # Formatting VMs disk
 $disk = (Get-Disk | Where-Object partitionstyle -eq 'raw')[0]
-$driveLetter = "F"
-$label = "VMsDisk"
-$disk | Initialize-Disk -PartitionStyle MBR -PassThru | `
-    New-Partition -UseMaximumSize -DriveLetter $driveLetter | `
-    Format-Volume -FileSystem NTFS -NewFileSystemLabel $label -Confirm:$false -Force
+if ($null -ne $disk) {
+    $driveLetter = "F"
+    $label = "VMsDisk"
+    $disk | Initialize-Disk -PartitionStyle MBR -PassThru | `
+        New-Partition -UseMaximumSize -DriveLetter $driveLetter | `
+        Format-Volume -FileSystem NTFS -NewFileSystemLabel $label -Confirm:$false -Force
+} else {
+    Write-Output "No raw disk found; the VMs disk is already formatted."
+}
 
 # Creating ArcBox path
 Write-Output "Creating ArcBox path"
@@ -108,7 +112,7 @@ Start-Transcript -Path $Env:ArcBoxLogsDir\Bootstrap.log
 $DeploymentStatusScript = Join-Path -Path $Env:ArcBoxDir -ChildPath 'DeploymentStatus.ps1'
 $CurrentDeploymentComponent = 'Client bootstrap'
 trap {
-    if (Test-Path $DeploymentStatusScript) {
+    if (-not [string]::IsNullOrWhiteSpace($DeploymentStatusScript) -and (Test-Path $DeploymentStatusScript)) {
         & $DeploymentStatusScript -Action Complete -Component $CurrentDeploymentComponent -Status Failed -Message $_.Exception.Message
         & $DeploymentStatusScript -Action Report -Open
     }
