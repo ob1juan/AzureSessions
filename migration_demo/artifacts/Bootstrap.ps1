@@ -218,16 +218,40 @@ if ($vmAutologon -eq "true") {
 
 Write-Header "Installing PowerShell 7"
 
-$ProgressPreference = 'SilentlyContinue'
-$url = "https://github.com/PowerShell/PowerShell/releases/latest"
-$latestVersion = (Invoke-WebRequest -UseBasicParsing -Uri $url).Content | Select-String -Pattern "v[0-9]+\.[0-9]+\.[0-9]+" | Select-Object -ExpandProperty Matches | Select-Object -ExpandProperty Value
-$downloadUrl = "https://github.com/PowerShell/PowerShell/releases/download/$latestVersion/PowerShell-$($latestVersion.Substring(1,5))-win-x64.msi"
-Invoke-WebRequest -UseBasicParsing -Uri $downloadUrl -OutFile .\PowerShell7.msi
-Start-Process msiexec.exe -Wait -ArgumentList '/I PowerShell7.msi /quiet ADD_EXPLORER_CONTEXT_MENU_OPENPOWERSHELL=1 ADD_FILE_CONTEXT_MENU_RUNPOWERSHELL=1 ENABLE_PSREMOTING=1 REGISTER_MANIFEST=1 USE_MU=1 ENABLE_MU=1 ADD_PATH=1'
-Remove-Item .\PowerShell7.msi
+if (Get-Command pwsh.exe -ErrorAction SilentlyContinue) {
+    Write-Output "PowerShell 7 is already installed."
+} else {
+    $ProgressPreference = 'SilentlyContinue'
+    $powerShell7Version = '7.6.10'
+    $powerShell7Installer = Join-Path $env:TEMP "PowerShell-$powerShell7Version-win-x64.msi"
+    $downloadUrl = "https://github.com/PowerShell/PowerShell/releases/download/v$powerShell7Version/PowerShell-$powerShell7Version-win-x64.msi"
+    $downloadError = $null
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        try {
+            Invoke-WebRequest -UseBasicParsing -Uri $downloadUrl -OutFile $powerShell7Installer -ErrorAction Stop
+            $downloadError = $null
+            break
+        } catch {
+            $downloadError = $_
+            Remove-Item $powerShell7Installer -Force -ErrorAction SilentlyContinue
+            if ($attempt -lt 5) {
+                Write-Warning "PowerShell 7 download failed (attempt $attempt of 5); retrying."
+                Start-Sleep -Seconds 15
+            }
+        }
+    }
+    if ($null -ne $downloadError) {
+        throw $downloadError
+    }
 
-Copy-Item $PsHome\Profile.ps1 -Destination "C:\Program Files\PowerShell\7\"
+    $installer = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/I `"$powerShell7Installer`" /quiet ADD_EXPLORER_CONTEXT_MENU_OPENPOWERSHELL=1 ADD_FILE_CONTEXT_MENU_RUNPOWERSHELL=1 ENABLE_PSREMOTING=1 REGISTER_MANIFEST=1 USE_MU=1 ENABLE_MU=1 ADD_PATH=1"
+    if ($installer.ExitCode -ne 0) {
+        throw "PowerShell 7 installation failed with exit code $($installer.ExitCode)."
+    }
+    Remove-Item $powerShell7Installer -Force -ErrorAction SilentlyContinue
+}
 
+Copy-Item $PsHome\Profile.ps1 -Destination "C:\Program Files\PowerShell\7\" -Force
 
 $modules = @("Azure.Arc.Jumpstart.Common")
 
