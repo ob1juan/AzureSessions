@@ -136,21 +136,22 @@ Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force
 
 Install-Module -Name Microsoft.PowerShell.PSResourceGet -Force
 
-# Pin Az-modules after other modules to avoid version conflicts
+# Install dependent Az modules before Az.Accounts. Installing Az modules can resolve the
+# latest compatible Az.Accounts version, so force the matching account bundle last.
 # See: https://github.com/microsoft/azure_arc/issues/3359
-Install-PSResource -Name Az.Accounts -Version 5.3.1 -Scope AllUsers -Quiet -AcceptLicense -TrustRepository -Reinstall
 Install-PSResource -Name Az.KeyVault -Version 6.4.1 -Scope AllUsers -Quiet -AcceptLicense -TrustRepository -Reinstall
 Install-PSResource -Name Az.Compute -Version 11.1.0 -Scope AllUsers -Quiet -AcceptLicense -TrustRepository -Reinstall
 Install-PSResource -Name Az.Resources -Version 9.0.0 -Scope AllUsers -Quiet -AcceptLicense -TrustRepository -Reinstall
+Install-PSResource -Name Az.Accounts -Version 5.5.5 -Scope AllUsers -Quiet -AcceptLicense -TrustRepository -Reinstall
 Install-PSResource -Name Microsoft.PowerShell.SecretManagement -Version 1.1.2 -Scope AllUsers -Quiet -AcceptLicense -TrustRepository -Reinstall
 
 # Import the module to ensure the correct version is loaded
-Import-Module Az.Accounts -RequiredVersion 5.3.1 -Force
-Import-Module Az.KeyVault -RequiredVersion 6.4.1 -Force
-Import-Module Az.Resources -RequiredVersion 9.0.0 -Force
+Import-Module Az.Accounts -RequiredVersion 5.5.5 -Force -ErrorAction Stop
+Import-Module Az.KeyVault -RequiredVersion 6.4.1 -Force -ErrorAction Stop
+Import-Module Az.Resources -RequiredVersion 9.0.0 -Force -ErrorAction Stop
 
-Connect-AzAccount -Identity
-Set-AzContext -SubscriptionId $subscriptionId
+Connect-AzAccount -Identity -Tenant $tenantId -Subscription $subscriptionId -ErrorAction Stop | Out-Null
+Set-AzContext -Tenant $tenantId -SubscriptionId $subscriptionId -ErrorAction Stop | Out-Null
 
 if (Test-Path $DeploymentStatusScript) {
     & $DeploymentStatusScript -Action Start -Component $CurrentDeploymentComponent -Message 'Started bootstrap-script...' -ResourceGroup $resourceGroup -SubscriptionId $subscriptionId -TenantId $tenantId
