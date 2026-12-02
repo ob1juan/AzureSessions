@@ -133,7 +133,12 @@ Invoke-WebRequest ($templateBaseUrl + "artifacts/PSProfile.ps1") -OutFile $PsHom
 
 # Extending C:\ partition to the maximum size
 Write-Host "Extending C:\ partition to the maximum size"
-Resize-Partition -DriveLetter C -Size $(Get-PartitionSupportedSize -DriveLetter C).SizeMax
+$partitionSize = Get-PartitionSupportedSize -DriveLetter C
+if ($partitionSize.SizeMax -gt (Get-Partition -DriveLetter C).Size) {
+    Resize-Partition -DriveLetter C -Size $partitionSize.SizeMax
+} else {
+    Write-Output "The C:\ partition is already at the maximum supported size."
+}
 
 # Installing PowerShell Modules
 Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force
