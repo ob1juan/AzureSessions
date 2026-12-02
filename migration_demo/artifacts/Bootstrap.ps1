@@ -70,7 +70,7 @@ if ($debugEnabled -eq "true") {
 }
 
 # Formatting VMs disk
-$disk = (Get-Disk | Where-Object partitionstyle -eq 'raw')[0]
+$disk = Get-Disk | Where-Object partitionstyle -eq 'raw' | Select-Object -First 1
 if ($null -ne $disk) {
     $driveLetter = "F"
     $label = "VMsDisk"
