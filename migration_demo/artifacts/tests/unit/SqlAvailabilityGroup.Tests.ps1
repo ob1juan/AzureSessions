@@ -86,6 +86,35 @@ Describe 'SQL availability-group completion gate' {
 }
 
 Describe 'SQL private-network gateway reservation' {
+    It 'creates a persistent Azure route without the unsupported PersistentStore creation parameter' {
+        $orchestratorPath = Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'ArcServersLogonScript.ps1'
+        $tokens = $null
+        $errors = $null
+        $orchestrator = [System.Management.Automation.Language.Parser]::ParseFile($orchestratorPath, [ref]$tokens, [ref]$errors)
+        if ($errors) { throw ($errors -join "`n") }
+        $routeCommand = $orchestrator.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.CommandAst] -and
+                $node.GetCommandName() -eq 'Invoke-Command' -and
+                $node.Extent.Text.Contains('No active network adapter was found for the Azure vWAN route.')
+        }, $true)
+        $routeBody = $routeCommand.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.ScriptBlockExpressionAst] } | Select-Object -First 1
+        function Get-NetAdapter { [pscustomobject]@{ Status = 'Up'; ifIndex = 12 } }
+        function Get-NetRoute { [CmdletBinding()]param($DestinationPrefix) }
+        function Remove-NetRoute { [CmdletBinding(SupportsShouldProcess = $true)]param([Parameter(ValueFromPipeline = $true)]$InputObject) process {} }
+        function New-NetRoute {
+            [CmdletBinding()]param($DestinationPrefix, $InterfaceIndex, $NextHop, $RouteMetric, $PolicyStore)
+            if ($PolicyStore -eq 'PersistentStore') { throw 'Invalid parameter PolicyStore PersistentStore' }
+            $script:createdRoute = [pscustomobject]@{ DestinationPrefix = $DestinationPrefix; NextHop = $NextHop; InterfaceIndex = $InterfaceIndex; PolicyStore = $PolicyStore }
+        }
+        $script:createdRoute = $null
+        & $routeBody.ScriptBlock.GetScriptBlock() -DestinationPrefix '10.16.0.0/16' -NextHop '10.10.1.102'
+        $createdRoute.DestinationPrefix | Should Be '10.16.0.0/16'
+        $createdRoute.NextHop | Should Be '10.10.1.102'
+        $createdRoute.InterfaceIndex | Should Be 12
+        ([string]::IsNullOrEmpty($createdRoute.PolicyStore)) | Should Be $true
+    }
+
     It 'matches the Windows DHCP lease client ID for both Ubuntu provisioning and VPN recovery' {
         $orchestratorPath = Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'ArcServersLogonScript.ps1'
         $tokens = $null

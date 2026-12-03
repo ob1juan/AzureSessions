@@ -2065,7 +2065,8 @@ fi
                             Where-Object { $_.NextHop -eq $NextHop -and $_.InterfaceIndex -eq $adapter.ifIndex } |
                             Select-Object -First 1
                         if ($null -eq $route) {
-                            New-NetRoute -DestinationPrefix $DestinationPrefix -InterfaceIndex $adapter.ifIndex -NextHop $NextHop -RouteMetric 5 -PolicyStore PersistentStore -ErrorAction Stop | Out-Null
+                            # Omitting PolicyStore creates both active and persistent routes.
+                            New-NetRoute -DestinationPrefix $DestinationPrefix -InterfaceIndex $adapter.ifIndex -NextHop $NextHop -RouteMetric 5 -ErrorAction Stop | Out-Null
                         }
                     } -ArgumentList $azureVnetAddressPrefix, $ubuntuVpnGatewayIp -ErrorAction Stop
                 }
