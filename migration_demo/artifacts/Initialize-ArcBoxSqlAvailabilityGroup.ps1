@@ -99,7 +99,7 @@ WHERE ag.name = N'ArcBoxAG';
             (Test-ArcBoxAgReplicaState -Rows $secondaryState -Databases $Databases -Role SECONDARY)
         if ($healthy) {
             foreach ($database in $Databases) {
-                $probe = Invoke-ArcBoxAgSql -Session $SecondarySession -Query "SELECT CONVERT(varchar(36), Token) AS Token FROM [$database].dbo.ArcBoxAgSyncProbe WHERE Id = 1;"
+                $probe = Invoke-ArcBoxAgSql -Session $SecondarySession -Query "USE [$database]; IF OBJECT_ID(N'dbo.ArcBoxAgSyncProbe', N'U') IS NOT NULL SELECT CONVERT(varchar(36), Token) AS Token FROM dbo.ArcBoxAgSyncProbe WHERE Id = 1;"
                 if ($probe.Token -ne $ProbeTokens[$database]) { $healthy = $false }
             }
             if ($healthy) {
@@ -192,7 +192,7 @@ EXEC master.dbo.sp_addserver @server = N'$newName', @local = 'local';
                 $ready = $false
                 for ($attempt = 1; $attempt -le 30; $attempt++) {
                     try {
-                        Invoke-Sqlcmd -TrustServerCertificate -AbortOnError -ErrorAction Stop -Query "IF SERVERPROPERTY('IsHadrEnabled') <> 1 THROW 51000, 'Always On is not enabled.', 1;" | Out-Null
+                        Invoke-Sqlcmd -TrustServerCertificate -AbortOnError -ErrorAction Stop -Query "IF ISNULL(CONVERT(int, SERVERPROPERTY('IsHadrEnabled')), 0) <> 1 THROW 51000, 'Always On is not enabled.', 1;" | Out-Null
                         $ready = $true
                         break
                     } catch {

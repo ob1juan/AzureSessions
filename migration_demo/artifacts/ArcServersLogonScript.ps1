@@ -1531,11 +1531,11 @@ if ($Env:flavor -ne 'DevOps') {
                 Set-VMProcessor -VMName $sqlSecondaryVmName -Count 2 -ErrorAction Stop
             }
             Set-VM -Name $sqlSecondaryVmName -AutomaticStartAction Start -AutomaticStopAction ShutDown -ErrorAction Stop
-            $secondaryMac = Get-VMNetworkAdapter -VMName $sqlSecondaryVmName -ErrorAction Stop | Select-Object -First 1 -ExpandProperty MacAddress
-            Set-ArcBoxDhcpReservation -Name $sqlSecondaryVmName -IPAddress $sqlSecondaryIp -MacAddress $secondaryMac
             if ((Get-VM -Name $sqlSecondaryVmName).State -ne 'Running') {
                 Start-VM -Name $sqlSecondaryVmName -ErrorAction Stop | Out-Null
             }
+            $secondaryMac = Get-VMNetworkAdapter -VMName $sqlSecondaryVmName -ErrorAction Stop | Select-Object -First 1 -ExpandProperty MacAddress
+            Set-ArcBoxDhcpReservation -Name $sqlSecondaryVmName -IPAddress $sqlSecondaryIp -MacAddress $secondaryMac
             Wait-ArcBoxWindowsVmReady -Name $sqlSecondaryVmName -Credential $winCreds
             Invoke-Command -VMName $sqlSecondaryVmName -Credential $winCreds -ErrorAction Stop -ScriptBlock {
                 param($NewReplica)

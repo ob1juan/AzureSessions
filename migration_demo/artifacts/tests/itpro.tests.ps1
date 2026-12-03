@@ -107,7 +107,7 @@ Describe "SQL Server availability group" {
         $query = @'
 Import-Module SqlServer -ErrorAction Stop
 Invoke-Sqlcmd -TrustServerCertificate -AbortOnError -ErrorAction Stop -Query "
-SELECT d.name, ars.role_desc, ars.operational_state_desc, drs.synchronization_state_desc,
+SELECT d.name, ars.role_desc, ars.operational_state_desc, ars.connected_state_desc, drs.synchronization_state_desc,
        drs.synchronization_health_desc, drs.is_suspended, drs.database_state_desc
 FROM sys.availability_groups ag
 JOIN sys.dm_hadr_availability_replica_states ars ON ars.group_id = ag.group_id AND ars.is_local = 1
@@ -119,16 +119,19 @@ WHERE ag.name = N'ArcBoxAG';"
         foreach ($target in @('SQL', 'SQL2')) {
             $states[$target] = @(& C:\ArcBox\Connect-ArcBoxVm.ps1 -Target $target -Command $query)
             $states[$target].Count | Should -Be 2
+            $states[$target].name | Should -Contain 'ArcBoxDemo'
+            $states[$target].name | Should -Contain 'AdventureWorksLT2022'
+            $expectedRole = if ($target -eq 'SQL') { 'PRIMARY' } else { 'SECONDARY' }
             foreach ($row in $states[$target]) {
+                $row.role_desc | Should -Be $expectedRole
                 $row.operational_state_desc | Should -Be 'ONLINE'
+                $row.connected_state_desc | Should -Be 'CONNECTED'
                 $row.database_state_desc | Should -Be 'ONLINE'
                 $row.synchronization_state_desc | Should -Be 'SYNCHRONIZED'
                 $row.synchronization_health_desc | Should -Be 'HEALTHY'
                 $row.is_suspended | Should -Be 0
             }
         }
-        @($states.SQL.role_desc | Select-Object -Unique) | Should -Be @('PRIMARY')
-        @($states.SQL2.role_desc | Select-Object -Unique) | Should -Be @('SECONDARY')
         foreach ($database in @('ArcBoxDemo', 'AdventureWorksLT2022')) {
             $probeQuery = "Invoke-Sqlcmd -TrustServerCertificate -AbortOnError -ErrorAction Stop -Query `"SELECT CONVERT(varchar(36), Token) AS Token FROM [$database].dbo.ArcBoxAgSyncProbe WHERE Id = 1;`""
             $primary = & C:\ArcBox\Connect-ArcBoxVm.ps1 -Target SQL -Command $probeQuery

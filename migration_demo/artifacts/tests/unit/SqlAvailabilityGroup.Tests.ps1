@@ -8,6 +8,12 @@ $healthFunction = $ast.Find({
     $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Test-ArcBoxAgReplicaState'
 }, $true)
 . ([scriptblock]::Create($healthFunction.Extent.Text))
+$waitFunction = $ast.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Wait-ArcBoxAgSynchronization'
+}, $true)
+. ([scriptblock]::Create($waitFunction.Extent.Text))
+function Invoke-ArcBoxAgSql { param($Session, $Query) throw 'Unexpected SQL call in unit test.' }
 
 Describe 'SQL availability-group completion gate' {
     BeforeEach {
@@ -58,5 +64,22 @@ Describe 'SQL availability-group completion gate' {
 
     It 'rejects unexpected replica roles rather than forcing failback' {
         Test-ArcBoxAgReplicaState -Rows $rows -Databases $databases -Role PRIMARY | Should Be $false
+    }
+
+    It 'does not declare success when synchronized databases contain an old probe transaction' {
+        Mock Test-ArcBoxAgReplicaState { $true }
+        Mock Invoke-ArcBoxAgSql { [pscustomobject]@{ Token = 'old-transaction' } }
+        Mock Start-Sleep {}
+        { Wait-ArcBoxAgSynchronization -Databases $databases -ProbeTokens @{ ArcBoxDemo = 'new-transaction'; AdventureWorksLT2022 = 'new-transaction' } -TimeoutSeconds 0 } |
+            Should Throw 'matching probe transactions'
+    }
+
+    It 'completes only after both databases expose the expected probe transaction' {
+        Mock Test-ArcBoxAgReplicaState { $true }
+        Mock Invoke-ArcBoxAgSql { [pscustomobject]@{ Token = 'new-transaction' } }
+        Mock Start-Sleep {}
+        Wait-ArcBoxAgSynchronization -Databases $databases -ProbeTokens @{ ArcBoxDemo = 'new-transaction'; AdventureWorksLT2022 = 'new-transaction' } -TimeoutSeconds 0
+        Assert-MockCalled Invoke-ArcBoxAgSql -Times 4 -Exactly -Scope It
+        Assert-MockCalled Start-Sleep -Times 0 -Exactly -Scope It
     }
 }
