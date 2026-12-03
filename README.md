@@ -102,7 +102,7 @@ exemptions, and then deploys the ARM template. It exposes every template option 
 parameters use PowerShell syntax such as `-DeployBastion:$false`. Add `-ValidateOnly` to run ARM
 validation without deploying the template resources.
 
-The deployment includes a Standard Virtual WAN hub, Virtual WAN VPN gateway, and Azure Firewall Standard. These resources accrue hourly charges; delete the demo resource group when the lab is complete.
+The deployment includes a Standard Virtual WAN hub, Virtual WAN VPN gateway, and Azure Firewall Standard. These resources accrue hourly charges; delete the demo resource group when the lab is complete. Do not run `Remove-MigrationDemo.ps1` while an ARM deployment is active because deleting the resource group cancels the deployment. The removal script now rejects that race unless `-AllowActiveDeploymentRemoval` is explicitly supplied.
 
 ## Demo Usage Summary
 

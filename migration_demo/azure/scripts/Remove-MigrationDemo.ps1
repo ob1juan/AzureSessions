@@ -11,6 +11,8 @@ param(
 
     [string] $PimJustification = 'Activate Owner to remove migration demo resources',
 
+    [switch] $AllowActiveDeploymentRemoval,
+
     # Defaults to US regions for the active cloud when not specified
     [string[]] $Locations = @()
 )
@@ -134,6 +136,16 @@ function Test-ResourceGroupExists {
     }
 
     throw "Owner authorization did not become effective for resource group '$ResourceGroup' within 10 minutes."
+}
+
+function Get-ActiveResourceGroupDeployments {
+    param([Parameter(Mandatory = $true)] [string] $ResourceGroup)
+
+    @(Invoke-AzJson -Arguments @(
+        'deployment', 'group', 'list',
+        '--resource-group', $ResourceGroup,
+        '--query', "[?properties.provisioningState=='Accepted' || properties.provisioningState=='Running' || properties.provisioningState=='Canceling'].{name:name,state:properties.provisioningState,timestamp:properties.timestamp}"
+    ))
 }
 
 function Get-ResourceDepth {
@@ -546,6 +558,19 @@ $resourceGroupExists = Test-ResourceGroupExists -ResourceGroup $ResourceGroupNam
 if (-not $resourceGroupExists) {
     Write-Host "Resource group '$ResourceGroupName' does not exist. Nothing to delete."
     return
+}
+
+$activeDeployments = @(Get-ActiveResourceGroupDeployments -ResourceGroup $ResourceGroupName)
+if ($activeDeployments.Count -gt 0 -and -not $AllowActiveDeploymentRemoval) {
+    $deploymentSummary = $activeDeployments | ForEach-Object { "$($_.name) [$($_.state)]" }
+    throw @"
+Resource group '$ResourceGroupName' has active ARM deployment(s): $($deploymentSummary -join ', ').
+Refusing to delete while deployment is running because resource-group deletion cancels active deployments.
+Wait for deployment completion, or rerun with -AllowActiveDeploymentRemoval if cancellation and deletion are intentional.
+"@
+}
+if ($activeDeployments.Count -gt 0) {
+    Write-Warning "Active deployment removal explicitly allowed: $($activeDeployments.name -join ', ')"
 }
 
 Write-Host "Preparing to delete resource group '$ResourceGroupName'"

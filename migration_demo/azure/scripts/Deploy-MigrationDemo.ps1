@@ -245,6 +245,24 @@ function Add-TemplateParameter {
     $Parameters[$Name] = @{ value = $Value }
 }
 
+function Get-ResourceGroupExistsForDeploymentError {
+    param(
+        [Parameter(Mandatory = $true)] [string] $ResourceGroup,
+        [Parameter(Mandatory = $true)] [string] $SubscriptionId
+    )
+
+    try {
+        return [bool](Invoke-AzJson -Arguments @(
+            'group', 'exists',
+            '--name', $ResourceGroup,
+            '--subscription', $SubscriptionId
+        ))
+    }
+    catch {
+        throw "Deployment was canceled, and the script could not determine whether resource group '$ResourceGroup' still exists: $($_.Exception.Message)"
+    }
+}
+
 if (-not (Get-Command az -ErrorAction SilentlyContinue)) {
     throw 'Azure CLI is required but was not found in PATH.'
 }
@@ -367,13 +385,38 @@ try {
         Write-Host "Deploying '$DeploymentName' to '$ResourceGroupName' in subscription '$($account.name)' ($($account.id))."
     }
 
-    $result = Invoke-AzJson -Arguments $deploymentArguments
+    try {
+        $result = Invoke-AzJson -Arguments $deploymentArguments
+    }
+    catch {
+        if ($_.Exception.Message -notmatch 'DeploymentCanceled|status"?\s*:\s*"Canceled"|\"code\"\s*:\s*\"Canceled\"') {
+            throw
+        }
+
+        $resourceGroupStillExists = Get-ResourceGroupExistsForDeploymentError `
+            -ResourceGroup $ResourceGroupName `
+            -SubscriptionId $account.id
+        if (-not $resourceGroupStillExists) {
+            throw @"
+Deployment '$DeploymentName' was canceled because resource group '$ResourceGroupName' was deleted concurrently.
+Deploy-MigrationDemo.ps1 does not cancel or delete the resource group itself; another process or user removed the deployment scope.
+Do not run Remove-MigrationDemo.ps1 or another group-delete operation while this deployment is active. Rerun this script after the deletion completes; it will recreate the resource group.
+"@
+        }
+
+        throw @"
+Deployment '$DeploymentName' was canceled externally while resource group '$ResourceGroupName' still exists.
+The deployment is not restarted automatically because cancellation may have been intentional.
+Confirm no cleanup job is running, then rerun Deploy-MigrationDemo.ps1 with a new deployment name.
+"@
+    }
     if ($ValidateOnly) {
         Write-Host "ARM template validation succeeded for subscription '$($account.name)'."
     }
     elseif ($NoWait) {
         Write-Host "Deployment '$DeploymentName' started. Monitor it with:"
         Write-Host "  az deployment group show --subscription '$($account.id)' --resource-group '$ResourceGroupName' --name '$DeploymentName'"
+        Write-Host 'Do not run resource-group cleanup until this deployment reaches a terminal state.'
     }
     else {
         Write-Host "Deployment '$DeploymentName' completed with state '$($result.properties.provisioningState)'."
