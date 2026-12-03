@@ -220,7 +220,91 @@ function Initialize-ArcBoxAzureCli {
         }
     }
 
-    throw 'Azure CLI (az) is not available yet; the WinGet host configuration may still be installing it.'
+    Write-Warning 'Azure CLI is unavailable after refreshing PATH; installing the current Windows MSI.'
+    $installerPath = Join-Path $env:TEMP 'AzureCLI.msi'
+    $installerUrl = 'https://aka.ms/installazurecliwindowsx64'
+    $downloadProgressPreference = $ProgressPreference
+    $ProgressPreference = 'SilentlyContinue'
+    try {
+        Invoke-WebRequest -UseBasicParsing -Uri $installerUrl -OutFile $installerPath -ErrorAction Stop
+    } finally {
+        $ProgressPreference = $downloadProgressPreference
+    }
+
+    $installation = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/I `"$installerPath`" /quiet /norestart"
+    Remove-Item $installerPath -Force -ErrorAction SilentlyContinue
+    if ($installation.ExitCode -notin @(0, 3010)) {
+        throw "Azure CLI MSI installation failed with exit code $($installation.ExitCode)."
+    }
+
+    $registryPath = @(
+        [Environment]::GetEnvironmentVariable('Path', 'Machine')
+        [Environment]::GetEnvironmentVariable('Path', 'User')
+    ) | Where-Object { $_ }
+    if ($registryPath) {
+        $env:PATH = $registryPath -join ';'
+    }
+
+    if (Get-Command az -ErrorAction SilentlyContinue) {
+        Write-Host 'Azure CLI resolved after MSI installation.'
+        return
+    }
+
+    foreach ($cliDirectory in $cliDirectories) {
+        if (Test-Path (Join-Path $cliDirectory 'az.cmd')) {
+            $env:PATH = "$env:PATH;$cliDirectory"
+            Write-Host "Azure CLI resolved from '$cliDirectory' after MSI installation."
+            return
+        }
+    }
+
+    throw 'Azure CLI MSI installation completed, but az.exe could not be resolved.'
+}
+
+function Initialize-ArcBoxAzCopy {
+    if (Get-Command azcopy -ErrorAction SilentlyContinue) {
+        return
+    }
+
+    $azCopyDirectory = Join-Path $env:ProgramFiles 'AzCopy'
+    $azCopyPath = Join-Path $azCopyDirectory 'azcopy.exe'
+    if (Test-Path $azCopyPath) {
+        $env:PATH = "$env:PATH;$azCopyDirectory"
+        return
+    }
+
+    Write-Warning 'AzCopy is unavailable; installing the current Windows ZIP package.'
+    $downloadPath = Join-Path $env:TEMP 'azcopy.zip'
+    $extractPath = Join-Path $env:TEMP 'azcopy'
+    $downloadProgressPreference = $ProgressPreference
+    $ProgressPreference = 'SilentlyContinue'
+    try {
+        Invoke-WebRequest -UseBasicParsing -Uri 'https://aka.ms/downloadazcopy-v10-windows' -OutFile $downloadPath -ErrorAction Stop
+    } finally {
+        $ProgressPreference = $downloadProgressPreference
+    }
+
+    Remove-Item $extractPath -Recurse -Force -ErrorAction SilentlyContinue
+    Expand-Archive -Path $downloadPath -DestinationPath $extractPath -Force
+    $downloadedAzCopy = Get-ChildItem -Path $extractPath -Filter azcopy.exe -Recurse -File |
+        Select-Object -First 1
+    if ($null -eq $downloadedAzCopy) {
+        throw 'AzCopy archive did not contain azcopy.exe.'
+    }
+
+    New-Item -Path $azCopyDirectory -ItemType Directory -Force | Out-Null
+    Copy-Item -Path $downloadedAzCopy.FullName -Destination $azCopyPath -Force
+    $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+    if (($machinePath -split ';') -notcontains $azCopyDirectory) {
+        [Environment]::SetEnvironmentVariable('Path', "$machinePath;$azCopyDirectory".Trim(';'), [EnvironmentVariableTarget]::Machine)
+    }
+    $env:PATH = "$env:PATH;$azCopyDirectory"
+    Remove-Item $downloadPath -Force -ErrorAction SilentlyContinue
+    Remove-Item $extractPath -Recurse -Force -ErrorAction SilentlyContinue
+    & $azCopyPath --version | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "AzCopy verification failed with exit code $LASTEXITCODE."
+    }
 }
 
 function ConvertTo-ArcBoxDhcpClientId {
@@ -1173,8 +1257,8 @@ if ($Env:flavor -ne 'DevOps') {
 
         # Required for CLI commands
         Write-Header 'Az CLI Login'
-        # Allows up to ~5 minutes for the WinGet host configuration to finish installing the CLI.
-        Invoke-ArcBoxWithRetry -Operation 'Azure CLI managed identity login' -MaxAttempts 10 -DelaySeconds 30 -ScriptBlock {
+        # The orchestrator can install Azure CLI itself if the WinGet package phase was delayed or failed.
+        Invoke-ArcBoxWithRetry -Operation 'Azure CLI managed identity login' -MaxAttempts 20 -DelaySeconds 30 -ScriptBlock {
             Initialize-ArcBoxAzureCli
             az login --identity --only-show-errors | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "az login --identity exited with code $LASTEXITCODE." }
@@ -1332,6 +1416,7 @@ if ($Env:flavor -ne 'DevOps') {
 
     # Update disk IOPS and throughput before downloading nested VMs
     az disk update --resource-group $env:resourceGroup --name $existingVMDisk.Name --disk-iops-read-write 80000 --disk-mbps-read-write 1200
+    Initialize-ArcBoxAzCopy
 
     $vhdImageToDownload = 'ArcBox-SQL-DEV.vhdx'
     if ($Env:sqlServerEdition -eq 'Standard') {

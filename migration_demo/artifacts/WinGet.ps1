@@ -45,9 +45,26 @@ Install-PSResource -Name NetworkingDsc -Scope AllUsers -Quiet -AcceptLicense -Tr
 Repair-WinGetPackageManager -AllUsers -Force -Latest -Verbose
 Repair-WinGetPackageManager -AllUsers -Force -Latest -Verbose
 
-# Apply WinGet Configuration files
-winget configure --file C:\ArcBox\DSC\common.dsc.yml --accept-configuration-agreements --disable-interactivity
+# Install packages directly because the WinGet DSC package resource can report partial failures
+# without propagating them to PowerShell.
+$requiredWingetPackages = @(
+    'Microsoft.AzureCLI'
+    'Microsoft.Azure.AZCopy.10'
+    'Microsoft.SQLServerManagementStudio'
+    'Microsoft.VisualStudioCode'
+)
+foreach ($packageId in $requiredWingetPackages) {
+    & winget install --exact --id $packageId --source winget --scope machine --accept-source-agreements --accept-package-agreements --disable-interactivity
+    if ($LASTEXITCODE -ne 0) {
+        throw "WinGet failed to install '$packageId' with exit code $LASTEXITCODE."
+    }
+}
+
+# Apply Hyper-V host configuration after package installation succeeds.
 winget configure --file C:\ArcBox\DSC\itpro.dsc.yml --accept-configuration-agreements --disable-interactivity
+if ($LASTEXITCODE -ne 0) {
+    throw "WinGet host configuration failed with exit code $LASTEXITCODE."
+}
 
 if (Test-Path $DeploymentStatusScript) {
     & $DeploymentStatusScript -Action Complete -Component $CurrentDeploymentComponent -Status Completed -Message 'WinGet packages and host DSC configuration completed.'
