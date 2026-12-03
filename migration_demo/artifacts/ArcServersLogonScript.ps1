@@ -2013,6 +2013,15 @@ fi
                     if ($ubuntuVmIp -ne $ubuntuVpnGatewayIp) {
                         throw "Ubuntu VPN endpoint '$ubuntuVmName' did not acquire required address '$ubuntuVpnGatewayIp' after its DHCP reservation was renewed."
                     }
+
+                }
+
+                Set-HostFileEntry -HostName $ubuntuVmName -IPAddress $ubuntuVmIp
+                $ubuntuWebsiteShortcutPath = Join-Path $env:USERPROFILE 'Desktop\Ubuntu Website.lnk'
+                if (Test-Path $ubuntuWebsiteShortcutPath) {
+                    $ubuntuWebsiteShortcut = $WshShell.CreateShortcut($ubuntuWebsiteShortcutPath)
+                    $ubuntuWebsiteShortcut.TargetPath = "http://$ubuntuVmIp/"
+                    $ubuntuWebsiteShortcut.Save()
                 }
 
                 Ensure-ArcBoxVpnNatMappings -InternalIPAddress $ubuntuVpnGatewayIp
