@@ -1,5 +1,101 @@
 $pimOwnerRoleDefinitionGuid = '8e3af657-a8ff-443c-a75c-2fe8c4bcb635'
 
+function Test-PimTransientAzureCliError {
+    param([Parameter(Mandatory = $true)] [string] $Message)
+
+    return $Message -match 'Connection aborted|ConnectionError|RemoteDisconnected|Remote end closed|timed out|timeout|TooManyRequests|ServiceUnavailable|InternalServerError|\b429\b|\b502\b|\b503\b|\b504\b'
+}
+
+function Invoke-PimWithRetry {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] [scriptblock] $ScriptBlock,
+        [Parameter(Mandatory = $true)] [string] $Operation,
+        [int] $MaxAttempts = 5,
+        [int] $InitialDelaySeconds = 2
+    )
+
+    $delaySeconds = $InitialDelaySeconds
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        try {
+            return & $ScriptBlock
+        }
+        catch {
+            if ($attempt -eq $MaxAttempts -or
+                -not (Test-PimTransientAzureCliError -Message $_.Exception.Message)) {
+                throw
+            }
+
+            Write-Warning "$Operation failed with a transient Azure CLI error (attempt $attempt of $MaxAttempts): $($_.Exception.Message)"
+            Start-Sleep -Seconds $delaySeconds
+            $delaySeconds = [Math]::Min($delaySeconds * 2, 30)
+        }
+    }
+}
+
+function ConvertFrom-PimAccessToken {
+    param([Parameter(Mandatory = $true)] [string] $AccessToken)
+
+    $tokenParts = $AccessToken.Split('.')
+    if ($tokenParts.Count -lt 2) {
+        return $null
+    }
+
+    $payload = $tokenParts[1].Replace('-', '+').Replace('_', '/')
+    $payload = $payload.PadRight(
+        $payload.Length + ((4 - ($payload.Length % 4)) % 4),
+        '='
+    )
+
+    try {
+        return [System.Text.Encoding]::UTF8.GetString(
+            [System.Convert]::FromBase64String($payload)
+        ) | ConvertFrom-Json
+    }
+    catch {
+        Write-Verbose "The Azure CLI access token was not a decodable JWT: $($_.Exception.Message)"
+        return $null
+    }
+}
+
+function Get-PimPrincipalFromAccessToken {
+    # ARM access tokens contain the signed-in principal's object ID and UPN, avoiding Microsoft Graph.
+    $tokenResponse = Invoke-PimWithRetry `
+        -Operation 'Read the signed-in Azure Resource Manager token' `
+        -ScriptBlock {
+            Invoke-AzJson -Arguments @(
+                'account', 'get-access-token',
+                '--resource-type', 'arm',
+                '--query', '{accessToken:accessToken}'
+            )
+        }
+    if ([string]::IsNullOrWhiteSpace($tokenResponse.accessToken)) {
+        return $null
+    }
+    $claims = ConvertFrom-PimAccessToken -AccessToken $tokenResponse.accessToken
+    if (-not $claims.oid) {
+        return $null
+    }
+
+    $userPrincipalName = @(
+        $claims.upn
+        $claims.preferred_username
+        $claims.unique_name
+        $claims.appid
+    ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1
+    $displayName = if (-not [string]::IsNullOrWhiteSpace($claims.name)) {
+        $claims.name
+    } else {
+        $userPrincipalName
+    }
+
+    return [pscustomobject]@{
+        id                = $claims.oid
+        displayName       = $displayName
+        userPrincipalName = $userPrincipalName
+    }
+}
+
 function Get-PimSignedInPrincipal {
     param([Parameter(Mandatory = $true)] [object] $Account)
 
@@ -9,13 +105,24 @@ function Get-PimSignedInPrincipal {
     )
 
     try {
-        return Invoke-AzJson -Arguments $arguments
+        $tokenPrincipal = Get-PimPrincipalFromAccessToken
+        if ($null -ne $tokenPrincipal) {
+            return $tokenPrincipal
+        }
+    }
+    catch {
+        Write-Warning "Unable to resolve the signed-in principal from the Azure Resource Manager token; falling back to Microsoft Graph: $($_.Exception.Message)"
+    }
+
+    try {
+        return Invoke-PimWithRetry `
+            -Operation 'Microsoft Graph signed-in user lookup' `
+            -ScriptBlock { Invoke-AzJson -Arguments $arguments }
     }
     catch {
         if ($_.Exception.Message -notmatch 'InteractionRequired|TokenCreatedWithOutdatedPolicies') {
             throw
         }
-
         Write-Host 'Azure CLI authentication is stale. Starting interactive sign-in to refresh Conditional Access claims.'
         Invoke-AzCommand -Arguments @(
             'login',
@@ -23,7 +130,20 @@ function Get-PimSignedInPrincipal {
             '--scope', 'https://graph.microsoft.com//.default'
         )
         Invoke-AzCommand -Arguments @('account', 'set', '--subscription', $Account.id)
-        return Invoke-AzJson -Arguments $arguments
+
+        try {
+            $tokenPrincipal = Get-PimPrincipalFromAccessToken
+            if ($null -ne $tokenPrincipal) {
+                return $tokenPrincipal
+            }
+        }
+        catch {
+            Write-Warning "Unable to resolve the signed-in principal from the refreshed token; retrying Microsoft Graph: $($_.Exception.Message)"
+        }
+
+        return Invoke-PimWithRetry `
+            -Operation 'Microsoft Graph signed-in user lookup after authentication refresh' `
+            -ScriptBlock { Invoke-AzJson -Arguments $arguments }
     }
 }
 
@@ -34,14 +154,18 @@ function Test-PimSubscriptionOwner {
     )
 
     try {
-        $assignments = @(Invoke-AzJson -Arguments @(
-            'role', 'assignment', 'list',
-            '--assignee-object-id', $PrincipalId,
-            '--scope', "/subscriptions/$SubscriptionId",
-            '--include-groups',
-            '--include-inherited',
-            '--fill-principal-name', 'false'
-        ))
+        $assignments = @(Invoke-PimWithRetry `
+            -Operation 'Read subscription Owner assignments' `
+            -ScriptBlock {
+                Invoke-AzJson -Arguments @(
+                    'role', 'assignment', 'list',
+                    '--assignee-object-id', $PrincipalId,
+                    '--scope', "/subscriptions/$SubscriptionId",
+                    '--include-groups',
+                    '--include-inherited',
+                    '--fill-principal-name', 'false'
+                )
+            })
     }
     catch {
         if ($_.Exception.Message -match 'AuthorizationFailed|Forbidden|does not have authorization') {
@@ -78,12 +202,16 @@ function Assert-PimSubscriptionOwner {
 
     Write-Host "Subscription Owner access is not active for '$($principal.userPrincipalName)'. Searching eligible PIM assignments."
     $subscriptionScope = "/subscriptions/$($Account.id)"
-    $eligibilityResponse = Invoke-AzJson -Arguments @(
-        'rest',
-        '--method', 'get',
-        '--url', "https://management.azure.com$subscriptionScope/providers/Microsoft.Authorization/roleEligibilityScheduleInstances?api-version=2020-10-01",
-        '--url-parameters', '$filter=asTarget()'
-    )
+    $eligibilityResponse = Invoke-PimWithRetry `
+        -Operation 'Read eligible PIM Owner assignments' `
+        -ScriptBlock {
+            Invoke-AzJson -Arguments @(
+                'rest',
+                '--method', 'get',
+                '--url', "https://management.azure.com$subscriptionScope/providers/Microsoft.Authorization/roleEligibilityScheduleInstances?api-version=2020-10-01",
+                '--url-parameters', '$filter=asTarget()'
+            )
+        }
     $ownerEligibility = @($eligibilityResponse.value | Where-Object {
         $_.properties.expandedProperties.roleDefinition.displayName -eq 'Owner' -or
         ($_.properties.roleDefinitionId -and
@@ -147,7 +275,9 @@ function Assert-PimSubscriptionOwner {
 
     Write-Host "Activating PIM Owner for '$($principal.userPrincipalName)' on subscription '$($Account.name)'."
     try {
-        $activation = Invoke-AzRestJson -Method 'put' -Url $requestUrl -Body $requestBody
+        $activation = Invoke-PimWithRetry `
+            -Operation 'Activate the eligible PIM Owner assignment' `
+            -ScriptBlock { Invoke-AzRestJson -Method 'put' -Url $requestUrl -Body $requestBody }
     }
     catch {
         if ($_.Exception.Message -notmatch 'RoleAssignmentExists|already exists') {
@@ -175,11 +305,15 @@ function Assert-PimSubscriptionOwner {
 
         Start-Sleep -Seconds 5
         try {
-            $activation = Invoke-AzJson -Arguments @(
-                'rest',
-                '--method', 'get',
-                '--url', $requestUrl
-            )
+            $activation = Invoke-PimWithRetry `
+                -Operation 'Read PIM Owner activation status' `
+                -ScriptBlock {
+                    Invoke-AzJson -Arguments @(
+                        'rest',
+                        '--method', 'get',
+                        '--url', $requestUrl
+                    )
+                }
         }
         catch {
             if ($_.Exception.Message -notmatch 'NotFound|Not Found|RoleAssignmentScheduleRequestNotFound') {
