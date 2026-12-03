@@ -133,14 +133,22 @@ function Test-SubscriptionOwner {
         [Parameter(Mandatory = $true)] [string] $PrincipalId
     )
 
-    $assignments = @(Invoke-AzJson -Arguments @(
-        'role', 'assignment', 'list',
-        '--assignee-object-id', $PrincipalId,
-        '--scope', "/subscriptions/$SubscriptionId",
-        '--include-groups',
-        '--include-inherited',
-        '--fill-principal-name', 'false'
-    ))
+    try {
+        $assignments = @(Invoke-AzJson -Arguments @(
+            'role', 'assignment', 'list',
+            '--assignee-object-id', $PrincipalId,
+            '--scope', "/subscriptions/$SubscriptionId",
+            '--include-groups',
+            '--include-inherited',
+            '--fill-principal-name', 'false'
+        ))
+    }
+    catch {
+        if ($_.Exception.Message -match 'AuthorizationFailed|Forbidden|does not have authorization') {
+            return $false
+        }
+        throw
+    }
 
     return @($assignments | Where-Object {
         $_.roleDefinitionName -eq 'Owner' -or
@@ -314,6 +322,7 @@ $account = Invoke-AzJson -Arguments @(
     'account', 'show',
     '--query', '{id:id,name:name,tenantId:tenantId,user:user}'
 )
+Write-Host "Checking PIM Owner access for subscription '$($account.name)' before resource group access."
 Assert-SubscriptionOwner -Account $account -Justification $PimJustification
 
 if (-not $PSCmdlet.ShouldProcess("$ResourceGroupName in $($account.name)", "Create or update resource group in $Location")) {
