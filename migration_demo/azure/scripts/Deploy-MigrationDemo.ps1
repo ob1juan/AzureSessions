@@ -389,6 +389,14 @@ try {
         $result = Invoke-AzJson -Arguments $deploymentArguments
     }
     catch {
+        if ($_.Exception.Message -match 'A vault with the same name already exists in deleted state') {
+            throw @"
+Deployment '$DeploymentName' is blocked by a soft-deleted Key Vault created by an earlier '$ResourceGroupName' deployment.
+Purge the matching deleted vault before redeploying:
+  pwsh ./migration_demo/azure/scripts/Remove-MigrationDemo.ps1 -PurgeOnly -ResourceGroupName '$ResourceGroupName' -Subscription '$($account.id)'
+Review the purge inventory when prompted. This is destructive and cannot be undone.
+"@
+        }
         if ($_.Exception.Message -notmatch 'DeploymentCanceled|status"?\s*:\s*"Canceled"|\"code\"\s*:\s*\"Canceled\"') {
             throw
         }

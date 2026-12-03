@@ -1,6 +1,5 @@
 [CmdletBinding(SupportsShouldProcess, DefaultParameterSetName = 'DeleteResourceGroup')]
 param(
-    [Parameter(ParameterSetName = 'DeleteResourceGroup')]
     [string] $ResourceGroupName = 'MigrationDemo',
 
     [Parameter(Mandatory = $true, ParameterSetName = 'PurgeSubscription')]
@@ -12,6 +11,8 @@ param(
     [string] $PimJustification = 'Activate Owner to remove migration demo resources',
 
     [switch] $AllowActiveDeploymentRemoval,
+
+    [switch] $Force,
 
     # Defaults to US regions for the active cloud when not specified
     [string[]] $Locations = @()
@@ -196,7 +197,7 @@ function Get-KeyVaultPurgeTargets {
 
     $deletedVaults = @(Invoke-AzJson -Arguments @(
         'keyvault', 'list-deleted',
-        '--query', '[].{name:name,location:properties.location,vaultId:properties.vaultId}'
+        '--query', '[].{name:name,location:properties.location,vaultId:properties.vaultId,purgeProtectionEnabled:properties.purgeProtectionEnabled,scheduledPurgeDate:properties.scheduledPurgeDate}'
     ))
 
     @($activeVaults) | Where-Object { $_ } | ForEach-Object {
@@ -208,12 +209,22 @@ function Get-KeyVaultPurgeTargets {
         }
     }
     @($deletedVaults) | Where-Object { $_ } | ForEach-Object {
-        [pscustomobject]@{
-            Name     = $_.name
-            Location = $_.location
-            ResourceGroup = if ($_.vaultId -match '/resourceGroups/([^/]+)') { $Matches[1] } else { 'Unknown' }
-            State    = 'SoftDeleted'
+        $originalResourceGroup = if ($_.vaultId -match '/resourceGroups/([^/]+)') {
+            $Matches[1]
+        } else {
+            'Unknown'
         }
+
+        [pscustomobject]@{
+            Name                  = $_.name
+            Location              = $_.location
+            ResourceGroup         = $originalResourceGroup
+            State                 = 'SoftDeleted'
+            PurgeProtectionEnabled = [bool]$_.purgeProtectionEnabled
+            ScheduledPurgeDate    = $_.scheduledPurgeDate
+        }
+    } | Where-Object {
+        $_.ResourceGroup -eq $ResourceGroupName
     }
 }
 
@@ -231,7 +242,13 @@ function Show-DestructiveResourceInventory {
                 Name         = $vault.Name
                 ResourceGroup = $vault.ResourceGroup
                 Location     = $vault.Location
-                Action       = if ($vault.State -eq 'Active') { 'Delete and purge' } else { 'Purge' }
+                Action       = if ($vault.State -eq 'Active') {
+                    'Delete and purge'
+                } elseif ($vault.PurgeProtectionEnabled) {
+                    "Cannot purge until $($vault.ScheduledPurgeDate)"
+                } else {
+                    'Purge'
+                }
             }
         }
         foreach ($storageAccount in $StorageAccounts) {
@@ -270,6 +287,9 @@ function Confirm-DestructiveResourceAction {
     if ($WhatIfPreference) {
         return $true
     }
+    if ($Force) {
+        return $true
+    }
 
     return $PSCmdlet.ShouldContinue(
         $Description,
@@ -292,8 +312,36 @@ function Remove-MigrationDemoKeyVaults {
                 )
             }
             catch {
-                Write-Warning "Unable to delete Key Vault '$($vault.Name)': $($_.Exception.Message)"
+                throw "Unable to delete Key Vault '$($vault.Name)': $($_.Exception.Message)"
             }
+        }
+    }
+}
+
+function Wait-KeyVaultPurgeTargets {
+    param([object[]] $Vaults)
+
+    if ($WhatIfPreference) {
+        return
+    }
+
+    foreach ($vault in @($Vaults | Where-Object { $_.State -eq 'Active' })) {
+        Write-Host "Waiting for Key Vault '$($vault.Name)' to enter soft-deleted state."
+        $deletedVault = $null
+        for ($attempt = 1; $attempt -le 60; $attempt++) {
+            $matchingDeletedVaults = @(Get-KeyVaultPurgeTargets -DeletedOnly |
+                Where-Object { $_.Name -eq $vault.Name -and $_.Location -eq $vault.Location })
+            $deletedVault = if ($matchingDeletedVaults.Count -gt 0) {
+                $matchingDeletedVaults[0]
+            }
+            if ($null -ne $deletedVault) {
+                break
+            }
+            Start-Sleep -Seconds 5
+        }
+
+        if ($null -eq $deletedVault) {
+            throw "Key Vault '$($vault.Name)' did not enter soft-deleted state within five minutes."
         }
     }
 }
@@ -303,6 +351,10 @@ function Remove-DeletedKeyVaults {
     param([object[]] $KeyVaults)
 
     foreach ($vault in $KeyVaults) {
+        if ($vault.PurgeProtectionEnabled) {
+            throw "Key Vault '$($vault.Name)' has purge protection enabled and cannot be purged until '$($vault.ScheduledPurgeDate)'."
+        }
+
         Write-Host "Purging soft-deleted Key Vault '$($vault.Name)' in '$($vault.Location)'"
         if ($PSCmdlet.ShouldProcess($vault.Name, 'az keyvault purge')) {
             try {
@@ -311,6 +363,18 @@ function Remove-DeletedKeyVaults {
                     '--name', $vault.Name,
                     '--location', $vault.Location
                 )
+                for ($attempt = 1; $attempt -le 60; $attempt++) {
+                    $stillDeleted = @(Get-KeyVaultPurgeTargets -DeletedOnly |
+                        Where-Object { $_.Name -eq $vault.Name -and $_.Location -eq $vault.Location }).Count -gt 0
+                    if (-not $stillDeleted) {
+                        Write-Host "Soft-deleted Key Vault '$($vault.Name)' was purged."
+                        break
+                    }
+                    Start-Sleep -Seconds 5
+                }
+                if ($attempt -gt 60) {
+                    throw "Key Vault '$($vault.Name)' remained in deleted state after purge."
+                }
             }
             catch {
                 throw "Unable to purge Key Vault '$($vault.Name)': $($_.Exception.Message)"
@@ -536,16 +600,33 @@ $account = Invoke-AzJson -Arguments @(
 Write-Host "Checking PIM Owner access for subscription '$($account.name)' before deleting resources."
 Assert-PimSubscriptionOwner -Account $account -Justification $PimJustification
 
+$resourceGroupExists = Test-ResourceGroupExists -ResourceGroup $ResourceGroupName
+$activeDeployments = @()
+if ($resourceGroupExists) {
+    $activeDeployments = @(Get-ActiveResourceGroupDeployments -ResourceGroup $ResourceGroupName)
+    if ($activeDeployments.Count -gt 0 -and -not $AllowActiveDeploymentRemoval) {
+        $deploymentSummary = $activeDeployments | ForEach-Object { "$($_.name) [$($_.state)]" }
+        throw @"
+Resource group '$ResourceGroupName' has active ARM deployment(s): $($deploymentSummary -join ', ').
+Refusing to purge or delete resources while deployment is running because cleanup can cancel or conflict with active operations.
+Wait for deployment completion, or rerun with -AllowActiveDeploymentRemoval if cleanup during deployment is intentional.
+"@
+    }
+    if ($activeDeployments.Count -gt 0) {
+        Write-Warning "Active deployment removal explicitly allowed: $($activeDeployments.name -join ', ')"
+    }
+}
+
 if ($PurgeOnly) {
-    Write-Host 'Searching the current subscription for soft-deleted Key Vaults'
+    Write-Host "Searching the current subscription for soft-deleted Key Vaults from resource group '$ResourceGroupName'"
     $keyVaultPurgeTargets = @(Get-KeyVaultPurgeTargets -DeletedOnly)
     Show-DestructiveResourceInventory -KeyVaults $keyVaultPurgeTargets -StorageAccounts @() -RecoveryServicesVaults @()
     if ($keyVaultPurgeTargets.Count -eq 0) {
-        Write-Host 'No soft-deleted Key Vaults found in the current subscription.'
+        Write-Host "No soft-deleted Key Vaults from resource group '$ResourceGroupName' were found."
         return
     }
 
-    if (-not (Confirm-DestructiveResourceAction -Description "Permanently purge all $($keyVaultPurgeTargets.Count) listed soft-deleted Key Vaults from the current subscription?")) {
+    if (-not (Confirm-DestructiveResourceAction -Description "Permanently purge all $($keyVaultPurgeTargets.Count) listed soft-deleted Key Vaults from resource group '$ResourceGroupName'?")) {
         Write-Host 'Purge cancelled.'
         return
     }
@@ -554,23 +635,21 @@ if ($PurgeOnly) {
     return
 }
 
-$resourceGroupExists = Test-ResourceGroupExists -ResourceGroup $ResourceGroupName
 if (-not $resourceGroupExists) {
-    Write-Host "Resource group '$ResourceGroupName' does not exist. Nothing to delete."
-    return
-}
+    $keyVaultPurgeTargets = @(Get-KeyVaultPurgeTargets -DeletedOnly)
+    if ($keyVaultPurgeTargets.Count -eq 0) {
+        Write-Host "Resource group '$ResourceGroupName' does not exist, and no matching soft-deleted Key Vaults were found. Nothing to delete or purge."
+        return
+    }
 
-$activeDeployments = @(Get-ActiveResourceGroupDeployments -ResourceGroup $ResourceGroupName)
-if ($activeDeployments.Count -gt 0 -and -not $AllowActiveDeploymentRemoval) {
-    $deploymentSummary = $activeDeployments | ForEach-Object { "$($_.name) [$($_.state)]" }
-    throw @"
-Resource group '$ResourceGroupName' has active ARM deployment(s): $($deploymentSummary -join ', ').
-Refusing to delete while deployment is running because resource-group deletion cancels active deployments.
-Wait for deployment completion, or rerun with -AllowActiveDeploymentRemoval if cancellation and deletion are intentional.
-"@
-}
-if ($activeDeployments.Count -gt 0) {
-    Write-Warning "Active deployment removal explicitly allowed: $($activeDeployments.name -join ', ')"
+    Show-DestructiveResourceInventory -KeyVaults $keyVaultPurgeTargets -StorageAccounts @() -RecoveryServicesVaults @()
+    if (-not (Confirm-DestructiveResourceAction -Description "Resource group '$ResourceGroupName' is absent. Permanently purge its $($keyVaultPurgeTargets.Count) listed soft-deleted Key Vault(s)?")) {
+        Write-Host 'Purge cancelled.'
+        return
+    }
+
+    Remove-DeletedKeyVaults -KeyVaults $keyVaultPurgeTargets
+    return
 }
 
 Write-Host "Preparing to delete resource group '$ResourceGroupName'"
@@ -602,6 +681,7 @@ foreach ($vault in $deletedRecoveryServicesVaults) {
 }
 
 Remove-MigrationDemoKeyVaults -KeyVaults $keyVaultPurgeTargets
+Wait-KeyVaultPurgeTargets -Vaults $keyVaultPurgeTargets
 $keyVaultPurgeTargets = @(Get-KeyVaultPurgeTargets -DeletedOnly)
 Remove-DeletedKeyVaults -KeyVaults $keyVaultPurgeTargets
 Remove-MigrationDemoLocks

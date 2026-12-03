@@ -102,7 +102,22 @@ exemptions, and then deploys the ARM template. It exposes every template option 
 parameters use PowerShell syntax such as `-DeployBastion:$false`. Add `-ValidateOnly` to run ARM
 validation without deploying the template resources.
 
-The deployment includes a Standard Virtual WAN hub, Virtual WAN VPN gateway, and Azure Firewall Standard. These resources accrue hourly charges; delete the demo resource group when the lab is complete. Do not run `Remove-MigrationDemo.ps1` while an ARM deployment is active because deleting the resource group cancels the deployment. The removal script now rejects that race unless `-AllowActiveDeploymentRemoval` is explicitly supplied.
+The deployment includes a Standard Virtual WAN hub, Virtual WAN VPN gateway, and Azure Firewall Standard. These resources accrue hourly charges; delete the demo resource group when the lab is complete. Do not run `Remove-MigrationDemo.ps1` while an ARM deployment is active because deleting the resource group cancels the deployment. The removal script rejects that race unless `-AllowActiveDeploymentRemoval` is explicitly supplied.
+
+The removal script purges Key Vaults that were soft-deleted from the selected resource group, including
+when the resource group itself has already been removed. To purge those leftovers without deleting a
+new or partially deployed resource group, run:
+
+```powershell
+./migration_demo/azure/scripts/Remove-MigrationDemo.ps1 `
+    -PurgeOnly `
+    -ResourceGroupName MigrationDemo `
+    -Subscription '<subscription-name-or-id>'
+```
+
+Review the displayed vault inventory before confirming. `-Force` can suppress that confirmation for
+intentional automation. Recovery Services deleted vaults cannot be permanently purged on demand by
+the Azure CLI and remain subject to their service retention period.
 
 ## Demo Usage Summary
 
