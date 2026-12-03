@@ -309,7 +309,8 @@ IF NOT EXISTS (SELECT 1 FROM sys.availability_groups WHERE name = N'ArcBoxAG')
             $fullBackup = Join-Path $primaryPaths.WorkPath "$database.bak"
             $logBackup = Join-Path $primaryPaths.WorkPath "$database.trn"
             Invoke-ArcBoxAgSql -Session $primarySession -Query @"
-ALTER DATABASE [$database] SET RECOVERY FULL;
+IF EXISTS (SELECT 1 FROM sys.databases WHERE name = N'$database' AND recovery_model_desc <> N'FULL')
+    ALTER DATABASE [$database] SET RECOVERY FULL;
 BACKUP DATABASE [$database] TO DISK = N'$($fullBackup.Replace("'", "''"))' WITH INIT, COMPRESSION, CHECKSUM;
 BACKUP LOG [$database] TO DISK = N'$($logBackup.Replace("'", "''"))' WITH INIT, CHECKSUM;
 "@ -QueryTimeout 600 | Out-Null
