@@ -310,11 +310,7 @@ function Initialize-ArcBoxAzCopy {
 function ConvertTo-ArcBoxDhcpClientId {
     param(
         [Parameter(Mandatory = $true)][string]$MacAddress,
-        # Prepend the DHCP hardware type byte (0x01 = Ethernet) to the MAC. systemd-networkd
-        # (netplan 'dhcp-identifier: mac', used by the nested Ubuntu VM) sends DHCP option 61 as
-        # htype + MAC (7 bytes, e.g. 01-00-15-5D-...), so its reservation ClientId must include the
-        # 01 prefix to match. Windows guests do not send option 61, so their reservations omit it and
-        # are matched on the hardware address (the plain 6-byte MAC).
+        # Use only when the DHCP server reports a client ID that retains the hardware-type byte.
         [switch]$IncludeHardwareTypePrefix
     )
 
@@ -572,8 +568,7 @@ function Set-ArcBoxDhcpReservation {
         [Parameter(Mandatory = $true)][string]$MacAddress,
         [string]$CurrentIPAddress = '',
         [string]$ScopeId = '10.10.1.0',
-        # Set for Linux guests that send a MAC-based DHCP client identifier (option 61) so the
-        # reservation ClientId includes the 0x01 Ethernet hardware-type prefix and actually matches.
+        # Windows DHCP reports the ArcBox networkd MAC client ID without this optional prefix.
         [switch]$IncludeHardwareTypePrefix
     )
 
@@ -1815,11 +1810,8 @@ if ($Env:flavor -ne 'DevOps') {
             if ([string]::IsNullOrWhiteSpace($ubuntuVmMacAddressRaw)) {
                 throw "Unable to determine MAC address for Ubuntu VM '$ubuntuVmName'. Cannot configure DHCP reservation."
             }
-            # The Ubuntu guest uses netplan 'dhcp-identifier: mac' (see Configure-UbuntuDns.sh), so it
-            # sends a MAC-based DHCP client identifier (option 61 = 01 + MAC). Include the matching
-            # 0x01 hardware-type prefix on the reservation ClientId so the VM is actually assigned its
-            # reserved 10.10.1.102 address instead of a dynamic pool address (e.g. 10.10.1.100).
-            Set-ArcBoxDhcpReservation -Name $ubuntuVmName -IPAddress $ubuntuVpnGatewayIp -MacAddress $ubuntuVmMacAddressRaw -IncludeHardwareTypePrefix
+            # Match the plain MAC client ID reported by Windows DHCP for networkd's MAC identifier.
+            Set-ArcBoxDhcpReservation -Name $ubuntuVmName -IPAddress $ubuntuVpnGatewayIp -MacAddress $ubuntuVmMacAddressRaw
             if (Get-VM -Name $SQLvmName -ErrorAction SilentlyContinue) {
                 $sqlVmMacAddress = (Get-VMNetworkAdapter -VMName $SQLvmName -ErrorAction Stop | Select-Object -First 1 -ExpandProperty MacAddress)
                 Set-ArcBoxDhcpReservation -Name $SQLvmName -IPAddress $SQLvmIp -MacAddress $sqlVmMacAddress
@@ -1992,7 +1984,7 @@ fi
                     Write-Host "Moving Ubuntu VPN endpoint '$ubuntuVmName' from '$ubuntuVmIp' onto its required address '$ubuntuVpnGatewayIp'."
                     $ubuntuVmMacAddressRaw = Get-VMNetworkAdapter -VMName $ubuntuVmName -ErrorAction Stop |
                         Select-Object -First 1 -ExpandProperty MacAddress
-                    Set-ArcBoxDhcpReservation -Name $ubuntuVmName -IPAddress $ubuntuVpnGatewayIp -MacAddress $ubuntuVmMacAddressRaw -CurrentIPAddress $ubuntuVmIp -IncludeHardwareTypePrefix
+                    Set-ArcBoxDhcpReservation -Name $ubuntuVmName -IPAddress $ubuntuVpnGatewayIp -MacAddress $ubuntuVmMacAddressRaw -CurrentIPAddress $ubuntuVmIp
 
                     Wait-ArcBoxLinuxSshReady -IPAddress $ubuntuVmIp -KeyFilePath $sshKeyPath -UserName $nestedLinuxUsername
                     $addressRenewSession = New-PSSession -HostName $ubuntuVmIp -KeyFilePath $sshKeyPath -UserName $nestedLinuxUsername -ErrorAction Stop

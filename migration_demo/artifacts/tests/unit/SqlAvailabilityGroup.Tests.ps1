@@ -29,6 +29,7 @@ Describe 'SQL availability-group completion gate' {
                     synchronization_health_desc = 'HEALTHY'
                     is_suspended = 0
                 }
+
             }
         )
         $script:databases = @('ArcBoxDemo', 'AdventureWorksLT2022')
@@ -81,5 +82,39 @@ Describe 'SQL availability-group completion gate' {
         Wait-ArcBoxAgSynchronization -Databases $databases -ProbeTokens @{ ArcBoxDemo = 'new-transaction'; AdventureWorksLT2022 = 'new-transaction' } -TimeoutSeconds 0
         Assert-MockCalled Invoke-ArcBoxAgSql -Times 4 -Exactly -Scope It
         Assert-MockCalled Start-Sleep -Times 0 -Exactly -Scope It
+    }
+}
+
+Describe 'SQL private-network gateway reservation' {
+    It 'matches the Windows DHCP lease client ID for both Ubuntu provisioning and VPN recovery' {
+        $orchestratorPath = Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'ArcServersLogonScript.ps1'
+        $tokens = $null
+        $errors = $null
+        $orchestrator = [System.Management.Automation.Language.Parser]::ParseFile($orchestratorPath, [ref]$tokens, [ref]$errors)
+        if ($errors) { throw ($errors -join "`n") }
+        $converter = $orchestrator.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'ConvertTo-ArcBoxDhcpClientId'
+        }, $true)
+        . ([scriptblock]::Create($converter.Extent.Text))
+        function Set-ArcBoxDhcpReservation {
+            param($Name, $IPAddress, $MacAddress, $CurrentIPAddress, [switch]$IncludeHardwareTypePrefix)
+            ConvertTo-ArcBoxDhcpClientId -MacAddress $MacAddress -IncludeHardwareTypePrefix:$IncludeHardwareTypePrefix
+        }
+        $ubuntuVmName = 'Test-pgsql'
+        $ubuntuVpnGatewayIp = '10.10.1.102'
+        $ubuntuVmMacAddressRaw = '00155D123456'
+        $ubuntuVmIp = '10.10.1.104'
+        $calls = $orchestrator.FindAll({
+            param($node)
+            $node -is [System.Management.Automation.Language.CommandAst] -and
+                $node.GetCommandName() -eq 'Set-ArcBoxDhcpReservation' -and
+                $node.Extent.Text.Contains('$ubuntuVmMacAddressRaw')
+        }, $true)
+        ($calls.Count -gt 0) | Should Be $true
+        foreach ($call in $calls) {
+            $clientId = . ([scriptblock]::Create($call.Extent.Text))
+            $clientId | Should Be '00-15-5D-12-34-56'
+        }
     }
 }
