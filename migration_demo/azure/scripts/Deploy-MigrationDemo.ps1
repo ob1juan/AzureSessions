@@ -200,6 +200,41 @@ function Invoke-AzJson {
     return $output | ConvertFrom-Json
 }
 
+function Invoke-AzCommand {
+    param([Parameter(Mandatory = $true)] [string[]] $Arguments)
+
+    $azCommand = Get-AzCliExecutable
+    $output = @(& $azCommand @Arguments --only-show-errors --output none 2>&1)
+    if ($LASTEXITCODE -ne 0) {
+        throw "Azure CLI command failed: az $($Arguments -join ' ')`n$($output -join [Environment]::NewLine)"
+    }
+}
+
+function Invoke-AzRestJson {
+    param(
+        [Parameter(Mandatory = $true)] [string] $Method,
+        [Parameter(Mandatory = $true)] [string] $Url,
+        [Parameter(Mandatory = $true)] [string] $Body
+    )
+
+    $bodyPath = Join-Path ([System.IO.Path]::GetTempPath()) "az-rest-$([guid]::NewGuid()).json"
+    try {
+        [System.IO.File]::WriteAllText($bodyPath, $Body, [System.Text.UTF8Encoding]::new($false))
+        return Invoke-AzJson -Arguments @(
+            'rest',
+            '--method', $Method,
+            '--url', $Url,
+            '--body', "@$bodyPath",
+            '--headers', 'Content-Type=application/json'
+        )
+    }
+    finally {
+        Remove-Item -LiteralPath $bodyPath -Force -ErrorAction SilentlyContinue
+    }
+}
+
+. (Join-Path $PSScriptRoot 'PimOwnerPreflight.ps1')
+
 function Add-TemplateParameter {
     param(
         [Parameter(Mandatory = $true)] [System.Collections.IDictionary] $Parameters,
@@ -233,7 +268,19 @@ if (-not (Test-Path -LiteralPath $resourceGroupScript)) {
     throw "Required script not found: $resourceGroupScript"
 }
 
-Write-Host "Preparing resource group '$ResourceGroupName' before deployment."
+if (-not [string]::IsNullOrWhiteSpace($Subscription)) {
+    Write-Host "Setting active subscription to '$Subscription'."
+    Invoke-AzCommand -Arguments @('account', 'set', '--subscription', $Subscription)
+}
+
+$account = Invoke-AzJson -Arguments @(
+    'account', 'show',
+    '--query', '{id:id,name:name,tenantId:tenantId,user:user}'
+)
+Write-Host "Checking PIM Owner access for subscription '$($account.name)' before deployment."
+Assert-PimSubscriptionOwner -Account $account -Justification $PimJustification
+
+Write-Host "PIM Owner access is ready. Preparing resource group '$ResourceGroupName' before deployment."
 & $resourceGroupScript `
     -ResourceGroupName $ResourceGroupName `
     -Subscription $Subscription `
@@ -242,10 +289,6 @@ Write-Host "Preparing resource group '$ResourceGroupName' before deployment."
     -SetPolicyExemptions:$SetPolicyExemptions `
     -SetTags:$SetResourceGroupTags
 
-$account = Invoke-AzJson -Arguments @(
-    'account', 'show',
-    '--query', '{id:id,name:name,tenantId:tenantId,user:user}'
-)
 if ([string]::IsNullOrWhiteSpace($TenantId)) {
     $TenantId = $account.tenantId
 }

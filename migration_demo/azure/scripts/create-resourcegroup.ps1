@@ -15,7 +15,6 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ownerRoleDefinitionGuid = '8e3af657-a8ff-443c-a75c-2fe8c4bcb635'
 $setPolicyExemptionsEnabled = -not $PSBoundParameters.ContainsKey('SetPolicyExemptions') -or $SetPolicyExemptions.IsPresent
 $setTagsEnabled = -not $PSBoundParameters.ContainsKey('SetTags') -or $SetTags.IsPresent
 $policyExclusions = @(
@@ -120,149 +119,7 @@ function Invoke-AzRestJson {
     }
 }
 
-function Get-SignedInPrincipal {
-    Invoke-AzJson -Arguments @(
-        'ad', 'signed-in-user', 'show',
-        '--query', '{id:id,displayName:displayName,userPrincipalName:userPrincipalName}'
-    )
-}
-
-function Test-SubscriptionOwner {
-    param(
-        [Parameter(Mandatory = $true)] [string] $SubscriptionId,
-        [Parameter(Mandatory = $true)] [string] $PrincipalId
-    )
-
-    try {
-        $assignments = @(Invoke-AzJson -Arguments @(
-            'role', 'assignment', 'list',
-            '--assignee-object-id', $PrincipalId,
-            '--scope', "/subscriptions/$SubscriptionId",
-            '--include-groups',
-            '--include-inherited',
-            '--fill-principal-name', 'false'
-        ))
-    }
-    catch {
-        if ($_.Exception.Message -match 'AuthorizationFailed|Forbidden|does not have authorization') {
-            return $false
-        }
-        throw
-    }
-
-    return @($assignments | Where-Object {
-        $_.roleDefinitionName -eq 'Owner' -or
-        ($_.roleDefinitionId -and $_.roleDefinitionId.EndsWith("/$ownerRoleDefinitionGuid", [System.StringComparison]::OrdinalIgnoreCase))
-    }).Count -gt 0
-}
-
-function Assert-SubscriptionOwner {
-    [CmdletBinding(SupportsShouldProcess = $true)]
-    param(
-        [Parameter(Mandatory = $true)] [object] $Account,
-        [Parameter(Mandatory = $true)] [string] $Justification
-    )
-
-    $principal = Get-SignedInPrincipal
-    if (-not $principal.id) {
-        throw 'Unable to determine the signed-in user object ID. PIM Owner activation requires an interactive user identity.'
-    }
-
-    if (Test-SubscriptionOwner -SubscriptionId $Account.id -PrincipalId $principal.id) {
-        Write-Host "Subscription Owner access confirmed for '$($principal.userPrincipalName)'."
-        return
-    }
-
-    Write-Host "Subscription Owner access is not active for '$($principal.userPrincipalName)'. Searching eligible PIM assignments."
-    $subscriptionScope = "/subscriptions/$($Account.id)"
-    $eligibilityResponse = Invoke-AzJson -Arguments @(
-        'rest',
-        '--method', 'get',
-        '--url', "https://management.azure.com$subscriptionScope/providers/Microsoft.Authorization/roleEligibilityScheduleInstances?api-version=2020-10-01",
-        '--url-parameters', '$filter=asTarget()'
-    )
-    $ownerEligibility = @($eligibilityResponse.value | Where-Object {
-        $_.properties.expandedProperties.roleDefinition.displayName -eq 'Owner' -or
-        ($_.properties.roleDefinitionId -and
-            $_.properties.roleDefinitionId.EndsWith("/$ownerRoleDefinitionGuid", [System.StringComparison]::OrdinalIgnoreCase))
-    })
-
-    if ($ownerEligibility.Count -eq 0) {
-        throw "The signed-in user is not an Owner and has no eligible PIM Owner assignment for subscription '$($Account.name)' ($($Account.id))."
-    }
-
-    $eligibility = @($ownerEligibility | Sort-Object @{
-        Expression = {
-            if ($_.properties.expandedProperties.principal.id -eq $principal.id -and
-                $_.properties.memberType -ne 'Inherited') {
-                0
-            }
-            else {
-                1
-            }
-        }
-    })[0]
-    $activationScope = $eligibility.properties.scope
-    $eligiblePrincipal = $eligibility.properties.expandedProperties.principal
-    Write-Host "Eligible PIM Owner assignment found at '$activationScope' through '$($eligiblePrincipal.displayName)' ($($eligiblePrincipal.type))."
-    $ownerRoleDefinitionId = if ($activationScope -like '/providers/Microsoft.Management/managementGroups/*') {
-        "/providers/Microsoft.Authorization/roleDefinitions/$ownerRoleDefinitionGuid"
-    }
-    else {
-        "$activationScope/providers/Microsoft.Authorization/roleDefinitions/$ownerRoleDefinitionGuid"
-    }
-
-    if (-not $PSCmdlet.ShouldProcess($activationScope, 'Activate eligible PIM Owner role for eight hours')) {
-        if ($WhatIfPreference) {
-            Write-Host 'Owner activation skipped because WhatIf is enabled.'
-            return
-        }
-        throw 'Owner activation was cancelled.'
-    }
-
-    $requestId = [guid]::NewGuid().ToString()
-    $requestUrl = "https://management.azure.com$activationScope/providers/Microsoft.Authorization/roleAssignmentScheduleRequests/$requestId`?api-version=2020-10-01"
-    $requestBody = @{
-        properties = @{
-            principalId                    = $principal.id
-            roleDefinitionId                = $ownerRoleDefinitionId
-            requestType                     = 'SelfActivate'
-            linkedRoleEligibilityScheduleId = $eligibility.properties.roleEligibilityScheduleId
-            justification                   = $Justification
-            scheduleInfo                    = @{
-                startDateTime = [DateTimeOffset]::UtcNow.ToString('o')
-                expiration    = @{
-                    type     = 'AfterDuration'
-                    duration = 'PT8H'
-                }
-            }
-        }
-    } | ConvertTo-Json -Depth 10 -Compress
-
-    Write-Host "Activating PIM Owner for '$($principal.userPrincipalName)' on subscription '$($Account.name)'."
-    $activation = Invoke-AzRestJson -Method 'put' -Url $requestUrl -Body $requestBody
-
-    for ($attempt = 1; $attempt -le 120; $attempt++) {
-        $status = $activation.properties.status
-        if ($status -in @('Denied', 'Failed', 'Canceled', 'Revoked', 'TimedOut', 'PendingApproval')) {
-            throw "PIM Owner activation request '$requestId' cannot complete automatically. Status: '$status'."
-        }
-        if ($status -in @('Granted', 'Provisioned') -and
-            (Test-SubscriptionOwner -SubscriptionId $Account.id -PrincipalId $principal.id)) {
-            Write-Host 'PIM Owner activation is effective.'
-            return
-        }
-
-        Start-Sleep -Seconds 5
-        $activation = Invoke-AzJson -Arguments @(
-            'rest',
-            '--method', 'get',
-            '--url', $requestUrl
-        )
-    }
-
-    throw "PIM Owner activation request '$requestId' did not become effective within 10 minutes. Last status: '$($activation.properties.status)'."
-}
+. (Join-Path $PSScriptRoot 'PimOwnerPreflight.ps1')
 
 function New-PolicyExemption {
     [CmdletBinding(SupportsShouldProcess = $true)]
@@ -323,7 +180,7 @@ $account = Invoke-AzJson -Arguments @(
     '--query', '{id:id,name:name,tenantId:tenantId,user:user}'
 )
 Write-Host "Checking PIM Owner access for subscription '$($account.name)' before resource group access."
-Assert-SubscriptionOwner -Account $account -Justification $PimJustification
+Assert-PimSubscriptionOwner -Account $account -Justification $PimJustification
 
 if (-not $PSCmdlet.ShouldProcess("$ResourceGroupName in $($account.name)", "Create or update resource group in $Location")) {
     return
