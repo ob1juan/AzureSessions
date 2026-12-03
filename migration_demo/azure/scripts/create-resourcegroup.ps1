@@ -20,11 +20,11 @@ $setPolicyExemptionsEnabled = -not $PSBoundParameters.ContainsKey('SetPolicyExem
 $setTagsEnabled = -not $PSBoundParameters.ContainsKey('SetTags') -or $SetTags.IsPresent
 $policyExclusions = @(
     @{
-        PolicyAssignmentId            = '/providers/microsoft.management/managementgroups/c2a60037-2356-452a-aa29-853c795d20f6/providers/microsoft.authorization/policyassignments/mcapsgovdenypolicies'
+        PolicyAssignmentName          = 'MCAPSGovDenyPolicies'
         PolicyDefinitionReferenceIds = @()
     }
     @{
-        PolicyAssignmentId            = '/providers/Microsoft.Management/managementGroups/Republic-sandboxes/providers/Microsoft.Authorization/policyAssignments/Enforce-ALZ-Sandbox'
+        PolicyAssignmentName          = 'Enforce-ALZ-Sandbox'
         PolicyDefinitionReferenceIds = @('SandboxNotAllowed')
     }
 )
@@ -284,6 +284,24 @@ function New-PolicyExemption {
     }
 }
 
+function Get-EffectivePolicyAssignments {
+    param(
+        [Parameter(Mandatory = $true)] [string] $ResourceGroupId
+    )
+
+    $assignments = [System.Collections.Generic.List[object]]::new()
+    $nextUrl = "https://management.azure.com$ResourceGroupId/providers/Microsoft.Authorization/policyAssignments?api-version=2022-06-01"
+    while (-not [string]::IsNullOrWhiteSpace($nextUrl)) {
+        $response = Invoke-AzJson -Arguments @('rest', '--method', 'get', '--url', $nextUrl)
+        foreach ($assignment in @($response.value)) {
+            $assignments.Add($assignment)
+        }
+        $nextUrl = $response.nextLink
+    }
+
+    return @($assignments)
+}
+
 if (-not (Get-Command az -ErrorAction SilentlyContinue)) {
     throw 'Azure CLI is required but was not found in PATH.'
 }
@@ -334,13 +352,24 @@ else {
 Write-Host "Resource group '$($resourceGroup.name)' is ready in '$($resourceGroup.location)'."
 
 if ($setPolicyExemptionsEnabled) {
+    $effectivePolicyAssignments = @(Get-EffectivePolicyAssignments -ResourceGroupId $resourceGroup.id)
     foreach ($policyExclusion in $policyExclusions) {
-        $exemptionParameters = @{
-            ResourceGroupId              = $resourceGroup.id
-            PolicyAssignmentId           = $policyExclusion.PolicyAssignmentId
-            PolicyDefinitionReferenceIds = @($policyExclusion.PolicyDefinitionReferenceIds)
+        $matchingAssignments = @($effectivePolicyAssignments | Where-Object {
+            $_.name -eq $policyExclusion.PolicyAssignmentName
+        })
+        if ($matchingAssignments.Count -eq 0) {
+            Write-Host "Policy assignment '$($policyExclusion.PolicyAssignmentName)' is not applicable to '$($resourceGroup.id)'; skipping its exemption."
+            continue
         }
-        New-PolicyExemption @exemptionParameters
+
+        foreach ($policyAssignment in $matchingAssignments) {
+            $exemptionParameters = @{
+                ResourceGroupId              = $resourceGroup.id
+                PolicyAssignmentId           = $policyAssignment.id
+                PolicyDefinitionReferenceIds = @($policyExclusion.PolicyDefinitionReferenceIds)
+            }
+            New-PolicyExemption @exemptionParameters
+        }
     }
 }
 
