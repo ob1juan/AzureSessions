@@ -80,6 +80,29 @@ function Invoke-AzCommand {
     }
 }
 
+function Invoke-AzRestJson {
+    param(
+        [Parameter(Mandatory = $true)] [string] $Method,
+        [Parameter(Mandatory = $true)] [string] $Url,
+        [Parameter(Mandatory = $true)] [string] $Body
+    )
+
+    $bodyPath = Join-Path ([System.IO.Path]::GetTempPath()) "az-rest-$([guid]::NewGuid()).json"
+    try {
+        [System.IO.File]::WriteAllText($bodyPath, $Body, [System.Text.UTF8Encoding]::new($false))
+        return Invoke-AzJson -Arguments @(
+            'rest',
+            '--method', $Method,
+            '--url', $Url,
+            '--body', "@$bodyPath",
+            '--headers', 'Content-Type=application/json'
+        )
+    }
+    finally {
+        Remove-Item -LiteralPath $bodyPath -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Get-SignedInPrincipal {
     param([Parameter(Mandatory = $true)] [object] $Account)
 
@@ -114,14 +137,22 @@ function Test-SubscriptionOwner {
     )
 
     $subscriptionScope = "/subscriptions/$SubscriptionId"
-    $assignments = @(Invoke-AzJson -Arguments @(
-        'role', 'assignment', 'list',
-        '--assignee-object-id', $PrincipalId,
-        '--scope', $subscriptionScope,
-        '--include-groups',
-        '--include-inherited',
-        '--fill-principal-name', 'false'
-    ))
+    try {
+        $assignments = @(Invoke-AzJson -Arguments @(
+            'role', 'assignment', 'list',
+            '--assignee-object-id', $PrincipalId,
+            '--scope', $subscriptionScope,
+            '--include-groups',
+            '--include-inherited',
+            '--fill-principal-name', 'false'
+        ))
+    }
+    catch {
+        if ($_.Exception.Message -match 'AuthorizationFailed|Forbidden|does not have authorization') {
+            return $false
+        }
+        throw
+    }
 
     return @($assignments | Where-Object {
         $_.roleDefinitionName -eq 'Owner' -or
@@ -181,7 +212,7 @@ function Assert-SubscriptionOwner {
     else {
         "$activationScope/providers/Microsoft.Authorization/roleDefinitions/$ownerRoleDefinitionGuid"
     }
-    if (-not $PSCmdlet.ShouldProcess($activationScope, 'Activate eligible PIM Owner role for one hour')) {
+    if (-not $PSCmdlet.ShouldProcess($activationScope, 'Activate eligible PIM Owner role for eight hours')) {
         if ($WhatIfPreference) {
             Write-Host 'Owner activation skipped because WhatIf is enabled.'
             return
@@ -198,10 +229,6 @@ function Assert-SubscriptionOwner {
             requestType                     = 'SelfActivate'
             linkedRoleEligibilityScheduleId = $eligibility.properties.roleEligibilityScheduleId
             justification                   = $Justification
-            ticketInfo                      = @{
-                ticketNumber = ''
-                ticketSystem = ''
-            }
             scheduleInfo                    = @{
                 startDateTime = [DateTimeOffset]::UtcNow.ToString('o')
                 expiration    = @{
@@ -213,13 +240,21 @@ function Assert-SubscriptionOwner {
     } | ConvertTo-Json -Depth 10 -Compress
 
     Write-Host "Activating PIM Owner for '$($principal.userPrincipalName)' on subscription '$($Account.name)'"
-    $activation = Invoke-AzJson -Arguments @(
-        'rest',
-        '--method', 'put',
-        '--url', $requestUrl,
-        '--body', $requestBody,
-        '--headers', 'Content-Type=application/json'
-    )
+    try {
+        $activation = Invoke-AzRestJson -Method 'put' -Url $requestUrl -Body $requestBody
+    }
+    catch {
+        if ($_.Exception.Message -notmatch 'RoleAssignmentExists|already exists') {
+            throw
+        }
+
+        Write-Host 'PIM Owner activation already exists; waiting for it to become effective.'
+        $activation = [pscustomobject]@{
+            properties = [pscustomobject]@{
+                status = 'Granted'
+            }
+        }
+    }
 
     for ($attempt = 1; $attempt -le 120; $attempt++) {
         $status = $activation.properties.status
@@ -233,11 +268,18 @@ function Assert-SubscriptionOwner {
         }
 
         Start-Sleep -Seconds 5
-        $activation = Invoke-AzJson -Arguments @(
-            'rest',
-            '--method', 'get',
-            '--url', $requestUrl
-        )
+        try {
+            $activation = Invoke-AzJson -Arguments @(
+                'rest',
+                '--method', 'get',
+                '--url', $requestUrl
+            )
+        }
+        catch {
+            if ($_.Exception.Message -notmatch 'NotFound|Not Found|RoleAssignmentScheduleRequestNotFound') {
+                throw
+            }
+        }
     }
 
     throw "PIM Owner activation request '$requestId' did not become effective within 10 minutes. Last status: '$($activation.properties.status)'."
@@ -249,6 +291,30 @@ function Get-MigrationDemoResources {
         '--resource-group', $ResourceGroupName,
         '--query', '[].{id:id,name:name,type:type,location:location}'
     ))
+}
+
+function Test-ResourceGroupExists {
+    param([Parameter(Mandatory = $true)] [string] $ResourceGroup)
+
+    for ($attempt = 1; $attempt -le 120; $attempt++) {
+        try {
+            return [bool](Invoke-AzJson -Arguments @(
+                'group', 'exists',
+                '--name', $ResourceGroup
+            ))
+        }
+        catch {
+            if ($_.Exception.Message -notmatch 'AuthorizationFailed|Forbidden|does not have authorization') {
+                throw
+            }
+            if ($attempt -eq 1) {
+                Write-Host 'PIM Owner is active; waiting for resource provider authorization to propagate.'
+            }
+            Start-Sleep -Seconds 5
+        }
+    }
+
+    throw "Owner authorization did not become effective for resource group '$ResourceGroup' within 10 minutes."
 }
 
 function Get-ResourceDepth {
@@ -636,6 +702,7 @@ $account = Invoke-AzJson -Arguments @(
     'account', 'show',
     '--query', '{id:id,name:name,tenantId:tenantId,user:user}'
 )
+Write-Host "Checking PIM Owner access for subscription '$($account.name)' before deleting resources."
 Assert-SubscriptionOwner -Account $account -Justification $PimJustification
 
 if ($PurgeOnly) {
@@ -656,12 +723,8 @@ if ($PurgeOnly) {
     return
 }
 
-$resourceGroupExists = & az group exists --name $ResourceGroupName --only-show-errors --output tsv
-if ($LASTEXITCODE -ne 0) {
-    throw "Unable to determine whether resource group '$ResourceGroupName' exists."
-}
-
-if ($resourceGroupExists -ne 'true') {
+$resourceGroupExists = Test-ResourceGroupExists -ResourceGroup $ResourceGroupName
+if (-not $resourceGroupExists) {
     Write-Host "Resource group '$ResourceGroupName' does not exist. Nothing to delete."
     return
 }
