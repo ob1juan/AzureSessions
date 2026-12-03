@@ -87,6 +87,17 @@ $defaultComponents = @(
         RecoveryInstructions = 'Fix VHD download, disk, or Hyper-V errors, then rerun ArcServersLogonScript. Existing VHDs are reused.'
     }
     @{
+        Name = 'ArcBox-SQL2 VM'
+        Description = 'Independent second SQL VM with a fresh source-image VHD, two vCPUs, 6 GB RAM, and reserved address 10.10.1.103.'
+        RunsOn = 'Client VM / Hyper-V host'
+        ScriptPath = 'C:\ArcBox\ArcServersLogonScript.ps1'
+        Command = 'Downloads a separate original SQL image and creates <prefix>-SQL2 on InternalNATSwitch.'
+        RerunCommand = 'pwsh.exe -NoProfile -File C:\ArcBox\ArcServersLogonScript.ps1 -ForceComponents "ArcBox-SQL2 VM"'
+        LogPath = 'C:\ArcBox\Logs\ArcServersLogonScript.log'
+        WorkingDirectory = 'C:\ArcBox'
+        RecoveryInstructions = 'Check host memory, disk space, image download, DHCP reservation, and PowerShell Direct connectivity. Never clone the running primary VHD.'
+    }
+    @{
         Name = 'Azure Migrate Appliance VM'
         Description = 'Azure Migrate appliance ZIP download, VHD extraction/rename, and Hyper-V VM creation for <prefix>-am (not Arc-enabled by this script).'
         RunsOn = 'Client VM / Hyper-V host'
@@ -142,6 +153,17 @@ $defaultComponents = @(
         RecoveryInstructions = 'Confirm the SQL VM is reachable through PowerShell Direct, then rerun ArcServersLogonScript. The database/site scripts are designed to be rerunnable.'
     }
     @{
+        Name = 'SQL Server availability group'
+        Description = 'Certificate-authenticated clusterless ArcBoxAG with synchronous ArcBoxDemo and AdventureWorksLT2022 replicas.'
+        RunsOn = 'Nested VMs: SQL and SQL2'
+        ScriptPath = 'C:\ArcBox\Initialize-ArcBoxSqlAvailabilityGroup.ps1'
+        Command = 'Enables Always On, configures encrypted endpoints, restores full/log backups with NORECOVERY, joins the databases, and verifies SYNCHRONIZED state plus replicated test writes.'
+        RerunCommand = 'pwsh.exe -NoProfile -File C:\ArcBox\ArcServersLogonScript.ps1 -ForceComponents "SQL Server availability group"'
+        LogPath = 'C:\ArcBox\Logs\ArcServersLogonScript.log'
+        WorkingDirectory = 'C:\ArcBox'
+        RecoveryInstructions = 'Requires SQL Server 2017+ Developer or Enterprise. Check TCP 5022, endpoint certificates, database recovery state, and replica DMVs. No automatic failover or listener is configured.'
+    }
+    @{
         Name = 'ArcBox-Ubuntu website and database'
         Description = 'AdventureWorksLT PostgreSQL schema conversion, Apache HTTPD reverse proxy, and Java/Tomcat storefront setup.'
         RunsOn = 'Nested VM: Ubuntu'
@@ -165,7 +187,7 @@ $defaultComponents = @(
     }
     @{
         Name = 'Time zone configuration'
-        Description = 'Aligns the Hyper-V host and both nested VMs (SQL and Ubuntu) to the time zone specified by the template.'
+        Description = 'Aligns the Hyper-V host, both SQL replicas, and Ubuntu to the time zone specified by the template.'
         RunsOn = 'Client VM / Hyper-V host and nested VMs'
         ScriptPath = 'C:\ArcBox\ArcServersLogonScript.ps1'
         Command = 'Set-TimeZone -Id <Windows time zone> on the host and SQL VM (via PowerShell Direct); timedatectl set-timezone <IANA time zone> on the Ubuntu VM (via SSH).'

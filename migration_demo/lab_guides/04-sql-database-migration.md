@@ -24,6 +24,39 @@ Create Azure Database Migration Service, register the self-hosted Integration Ru
 
 ## Part 1: Create Azure Database Migration Service
 
+### Source availability group
+
+The host automation also provisions `<prefix>-SQL2` at `10.10.1.103` (two vCPUs and
+6 GB RAM, plus a separate SQL VHD). `ArcBoxAG` synchronously replicates both
+`AdventureWorksLT2022` and the website's `ArcBoxDemo` database from `<prefix>-SQL`.
+Use SQL Server 2017 or later, **Developer or Enterprise** edition; Standard edition
+does not support this two-database clusterless configuration.
+
+This is a workgroup, certificate-authenticated **read-scale/lab AG**, not a
+high-availability cluster. There is no listener or automatic failover. The website
+and migration connection continue to use `<prefix>-SQL`; a manually coordinated
+failover requires updating application connections.
+
+The **SQL Server availability group** deployment component completes only after
+both replicas are online, both databases are `SYNCHRONIZED` and healthy, and a
+new probe transaction in each primary database is readable on SQL2. The helper
+uses full recovery, checksum-verified full/log backups, `NORECOVERY` restores, and
+certificate-authenticated encrypted TCP 5022 endpoints. Initial seeding replaces
+the selected factory sample databases only on a newly provisioned SQL2 VM marked
+for initialization. Reruns reuse joined databases and refuse to overwrite unrelated
+existing databases or force failback.
+
+On the Hyper-V host, open SQL2 with `C:\ArcBox\Connect-ArcBoxVm.ps1 -Target SQL2`.
+To retry configuration and write fresh replication probes, run:
+
+```powershell
+pwsh.exe -NoProfile -File C:\ArcBox\ArcServersLogonScript.ps1 `
+    -ForceComponents 'SQL Server availability group'
+```
+
+Check `C:\ArcBox\Logs\ArcServersLogonScript.log` for endpoint, seeding, and
+synchronization errors. A timeout is a failed component, not a successful deployment.
+
 1. In the Azure portal, search for **Azure Database Migration Service** and select **Create**.
 2. On **Create Data Migration Service**, select the subscription and resource group used for the migration demo.
 3. Select the same Azure region as the deployed demo resources.

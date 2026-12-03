@@ -98,6 +98,47 @@ Describe "ArcBox demo websites" {
     }
 }
 
+Describe "SQL Server availability group" {
+    It "runs the second SQL VM" {
+        (Get-VM -Name "$($env:namingPrefix)-SQL2").State | Should -Be 'Running'
+    }
+
+    It "has online synchronous replicas and matching replicated test writes for both databases" {
+        $query = @'
+Import-Module SqlServer -ErrorAction Stop
+Invoke-Sqlcmd -TrustServerCertificate -AbortOnError -ErrorAction Stop -Query "
+SELECT d.name, ars.role_desc, ars.operational_state_desc, drs.synchronization_state_desc,
+       drs.synchronization_health_desc, drs.is_suspended, drs.database_state_desc
+FROM sys.availability_groups ag
+JOIN sys.dm_hadr_availability_replica_states ars ON ars.group_id = ag.group_id AND ars.is_local = 1
+JOIN sys.dm_hadr_database_replica_states drs ON drs.group_id = ag.group_id AND drs.is_local = 1
+JOIN sys.databases d ON d.database_id = drs.database_id
+WHERE ag.name = N'ArcBoxAG';"
+'@
+        $states = @{}
+        foreach ($target in @('SQL', 'SQL2')) {
+            $states[$target] = @(& C:\ArcBox\Connect-ArcBoxVm.ps1 -Target $target -Command $query)
+            $states[$target].Count | Should -Be 2
+            foreach ($row in $states[$target]) {
+                $row.operational_state_desc | Should -Be 'ONLINE'
+                $row.database_state_desc | Should -Be 'ONLINE'
+                $row.synchronization_state_desc | Should -Be 'SYNCHRONIZED'
+                $row.synchronization_health_desc | Should -Be 'HEALTHY'
+                $row.is_suspended | Should -Be 0
+            }
+        }
+        @($states.SQL.role_desc | Select-Object -Unique) | Should -Be @('PRIMARY')
+        @($states.SQL2.role_desc | Select-Object -Unique) | Should -Be @('SECONDARY')
+        foreach ($database in @('ArcBoxDemo', 'AdventureWorksLT2022')) {
+            $probeQuery = "Invoke-Sqlcmd -TrustServerCertificate -AbortOnError -ErrorAction Stop -Query `"SELECT CONVERT(varchar(36), Token) AS Token FROM [$database].dbo.ArcBoxAgSyncProbe WHERE Id = 1;`""
+            $primary = & C:\ArcBox\Connect-ArcBoxVm.ps1 -Target SQL -Command $probeQuery
+            $secondary = & C:\ArcBox\Connect-ArcBoxVm.ps1 -Target SQL2 -Command $probeQuery
+            $primary.Token | Should -Not -BeNullOrEmpty
+            $secondary.Token | Should -Be $primary.Token
+        }
+    }
+}
+
 Describe "Hyper-V host guest command-line access" {
     BeforeAll {
         $connectScript = 'C:\ArcBox\Connect-ArcBoxVm.ps1'

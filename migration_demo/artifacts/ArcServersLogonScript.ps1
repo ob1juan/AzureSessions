@@ -1147,6 +1147,9 @@ if ($Env:flavor -ne 'DevOps') {
     $winCreds = New-Object System.Management.Automation.PSCredential ($nestedWindowsUsername, $secWindowsPassword)
     $SQLvmName = "$namingPrefix-SQL"
     $SQLvmvhdPath = "$Env:ArcBoxVMDir\$namingPrefix-SQL.vhdx"
+    $sqlSecondaryVmName = "$namingPrefix-SQL2"
+    $sqlSecondaryVhdPath = "$Env:ArcBoxVMDir\$sqlSecondaryVmName.vhdx"
+    $sqlSecondaryIp = '10.10.1.103'
     $azureMigrateApplianceVmName = "$namingPrefix-am"
     $azureMigrateApplianceVhdPath = "$Env:ArcBoxVMDir\$azureMigrateApplianceVmName.vhd"
     $azureMigrateApplianceZipPath = "$Env:ArcBoxVMDir\$azureMigrateApplianceVmName.zip"
@@ -1505,6 +1508,70 @@ if ($Env:flavor -ne 'DevOps') {
         } catch {
             Write-Warning "Component 'ArcBox-SQL VM' failed: $($_.Exception.Message)"
             Complete-DeploymentComponent -Name 'ArcBox-SQL VM' -Status Failed -Message $_.Exception.Message
+        }
+    }
+
+    if (-not (Test-ComponentCompleted -Name 'ArcBox-SQL2 VM')) {
+        Start-DeploymentComponent -Name 'ArcBox-SQL2 VM' -Message 'Creating an independent SQL replica from the original SQL image.'
+        try {
+            if (-not (Test-Path -LiteralPath $sqlSecondaryVhdPath)) {
+                azcopy cp $vhdSourceFolder $Env:ArcBoxVMDir --include-pattern "$vhdImageToDownload" --recursive=true --overwrite=true --check-length=false --log-level=ERROR
+                if ($LASTEXITCODE -ne 0) { throw "SQL2 image download exited with code $LASTEXITCODE." }
+                $downloadedVhd = Join-Path $Env:ArcBoxVMDir $vhdImageToDownload
+                if (-not (Test-VHD -Path $downloadedVhd -ErrorAction Stop)) {
+                    throw "The downloaded SQL2 image is not a valid VHD: $downloadedVhd"
+                }
+                Move-Item -LiteralPath $downloadedVhd -Destination $sqlSecondaryVhdPath -ErrorAction Stop
+            }
+            $secondaryVm = Get-VM -Name $sqlSecondaryVmName -ErrorAction SilentlyContinue
+            $newSecondaryVm = $null -eq $secondaryVm
+            if ($newSecondaryVm) {
+                New-VM -Name $sqlSecondaryVmName -Generation 2 -MemoryStartupBytes 6GB `
+                    -Path $Env:ArcBoxVMDir -SwitchName 'InternalNATSwitch' -VHDPath $sqlSecondaryVhdPath -ErrorAction Stop | Out-Null
+                Set-VMProcessor -VMName $sqlSecondaryVmName -Count 2 -ErrorAction Stop
+            }
+            Set-VM -Name $sqlSecondaryVmName -AutomaticStartAction Start -AutomaticStopAction ShutDown -ErrorAction Stop
+            $secondaryMac = Get-VMNetworkAdapter -VMName $sqlSecondaryVmName -ErrorAction Stop | Select-Object -First 1 -ExpandProperty MacAddress
+            Set-ArcBoxDhcpReservation -Name $sqlSecondaryVmName -IPAddress $sqlSecondaryIp -MacAddress $secondaryMac
+            if ((Get-VM -Name $sqlSecondaryVmName).State -ne 'Running') {
+                Start-VM -Name $sqlSecondaryVmName -ErrorAction Stop | Out-Null
+            }
+            Wait-ArcBoxWindowsVmReady -Name $sqlSecondaryVmName -Credential $winCreds
+            Invoke-Command -VMName $sqlSecondaryVmName -Credential $winCreds -ErrorAction Stop -ScriptBlock {
+                param($NewReplica)
+                $ErrorActionPreference = 'Stop'
+                $adapter = Get-NetAdapter | Where-Object Status -eq 'Up' | Select-Object -First 1
+                if ($null -eq $adapter) { throw 'SQL2 has no active network adapter.' }
+                if ($NewReplica) {
+                    New-Item -Path 'C:\ArcBox' -ItemType Directory -Force | Out-Null
+                    New-Item -Path 'C:\ArcBox\SqlAvailabilityReplica.pending' -ItemType File -Force | Out-Null
+                }
+                if ((Get-NetIPInterface -InterfaceIndex $adapter.ifIndex -AddressFamily IPv4).Dhcp -ne 'Enabled') {
+                    Remove-NetIPAddress -InterfaceIndex $adapter.ifIndex -AddressFamily IPv4 -Confirm:$false
+                    Remove-NetRoute -InterfaceIndex $adapter.ifIndex -AddressFamily IPv4 -Confirm:$false
+                    Set-NetIPInterface -InterfaceIndex $adapter.ifIndex -AddressFamily IPv4 -Dhcp Enabled
+                }
+                Set-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -ResetServerAddresses
+                ipconfig /renew | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "SQL2 DHCP renewal exited with code $LASTEXITCODE." }
+            } -ArgumentList $newSecondaryVm
+            $secondaryHostname = Invoke-Command -VMName $sqlSecondaryVmName -Credential $winCreds -ScriptBlock { $env:COMPUTERNAME } -ErrorAction Stop
+            if ($secondaryHostname -ne $sqlSecondaryVmName) {
+                Invoke-Command -VMName $sqlSecondaryVmName -Credential $winCreds -ScriptBlock {
+                    Rename-Computer -NewName $using:sqlSecondaryVmName -Restart -ErrorAction Stop
+                } -ErrorAction Stop
+                Start-Sleep -Seconds 20
+                Wait-ArcBoxWindowsVmReady -Name $sqlSecondaryVmName -Credential $winCreds
+            }
+            $actualSecondaryIp = Get-ArcBoxVmInternalIPv4 -Name $sqlSecondaryVmName -SubnetPrefix '10.10.1.'
+            if ($actualSecondaryIp -ne $sqlSecondaryIp) {
+                throw "SQL2 acquired '$actualSecondaryIp' instead of reserved address '$sqlSecondaryIp'."
+            }
+            Set-HostFileEntry -HostName $sqlSecondaryVmName -IPAddress $sqlSecondaryIp
+            Complete-DeploymentComponent -Name 'ArcBox-SQL2 VM' -Message "SQL2 is running at $sqlSecondaryIp with its own VHD."
+        } catch {
+            Write-Warning "Component 'ArcBox-SQL2 VM' failed: $($_.Exception.Message)"
+            Complete-DeploymentComponent -Name 'ArcBox-SQL2 VM' -Status Failed -Message $_.Exception.Message
         }
     }
 
@@ -1980,8 +2047,9 @@ fi
                 $vpnCommand = "VPN_SHARED_KEY_FILE='$remoteSharedKeyPath' VPN_SITE_PUBLIC_IP='$vpnSitePublicIp' VPN_GATEWAY_PUBLIC_IP='$vpnGatewayPublicIp' HYPERV_NETWORK_PREFIX='$hyperVNetworkAddressPrefix' AZURE_NETWORK_PREFIX='$azureVnetAddressPrefix' bash '$vpnConfigRemotePath'"
                 Invoke-ArcBoxLinuxScript -Session $vpnSession -Command $vpnCommand
 
-                if (Get-VM -Name $SQLvmName -ErrorAction SilentlyContinue) {
-                    Invoke-Command -VMName $SQLvmName -Credential $winCreds -ScriptBlock {
+                foreach ($sqlRouteVm in @($SQLvmName, $sqlSecondaryVmName)) {
+                    if (-not (Get-VM -Name $sqlRouteVm -ErrorAction SilentlyContinue)) { continue }
+                    Invoke-Command -VMName $sqlRouteVm -Credential $winCreds -ScriptBlock {
                         param($DestinationPrefix, $NextHop)
                         $adapter = Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | Select-Object -First 1
                         if ($null -eq $adapter) {
@@ -2048,6 +2116,21 @@ fi
             } catch {
                 Write-Warning "Component 'ArcBox-SQL website and database' failed: $($_.Exception.Message)"
                 Complete-DeploymentComponent -Name 'ArcBox-SQL website and database' -Status Failed -Message $_.Exception.Message
+            }
+        }
+
+        if (-not (Test-ComponentCompleted -Name 'SQL Server availability group')) {
+            Start-DeploymentComponent -Name 'SQL Server availability group' -Message 'Seeding both SQL databases and verifying synchronous clusterless replication.'
+            try {
+                Wait-ArcBoxWindowsVmReady -Name $SQLvmName -Credential $winCreds
+                Wait-ArcBoxWindowsVmReady -Name $sqlSecondaryVmName -Credential $winCreds
+                & (Join-Path $Env:ArcBoxDir 'Initialize-ArcBoxSqlAvailabilityGroup.ps1') `
+                    -PrimaryVmName $SQLvmName -SecondaryVmName $sqlSecondaryVmName `
+                    -PrimaryIPAddress $SQLvmIp -SecondaryIPAddress $sqlSecondaryIp -Credential $winCreds
+                Complete-DeploymentComponent -Name 'SQL Server availability group' -Message 'ArcBoxDemo and AdventureWorksLT2022 are online and SYNCHRONIZED on both replicas; replicated test writes verified.'
+            } catch {
+                Write-Warning "Component 'SQL Server availability group' failed: $($_.Exception.Message)"
+                Complete-DeploymentComponent -Name 'SQL Server availability group' -Status Failed -Message $_.Exception.Message
             }
         }
 
@@ -2289,8 +2372,8 @@ sudo ufw allow 'Apache Full' >/dev/null 2>&1 || true
                 # Host (Hyper-V / Client VM) - Windows time zone ID. Idempotent.
                 Set-TimeZone -Id $autoShutdownTimezone
 
-                # Nested SQL VM (Windows) via PowerShell Direct - same Windows time zone ID.
-                Invoke-Command -VMName $SQLvmName -Credential $winCreds -ScriptBlock {
+                # Nested SQL replicas use the same Windows time zone ID.
+                Invoke-Command -VMName @($SQLvmName, $sqlSecondaryVmName) -Credential $winCreds -ScriptBlock {
                     Set-TimeZone -Id $using:autoShutdownTimezone
                 } -ErrorAction Stop
 

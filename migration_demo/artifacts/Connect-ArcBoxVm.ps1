@@ -17,7 +17,7 @@ Opens an authenticated shell or runs a command on an ArcBox nested VM from the H
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true, Position = 0)]
-    [ValidateSet('Windows', 'Linux', 'SQL', 'PostgreSQL')]
+    [ValidateSet('Windows', 'Linux', 'SQL', 'SQL2', 'PostgreSQL')]
     [string]$Target,
 
     [Parameter(Position = 1)]
@@ -57,8 +57,9 @@ function Resolve-ArcBoxVmIPv4 {
     return $ipAddress
 }
 
-if ($Target -in @('Windows', 'SQL')) {
-    $vmName = Resolve-ArcBoxVmName -Suffix 'SQL'
+if ($Target -in @('Windows', 'SQL', 'SQL2')) {
+    $suffix = if ($Target -eq 'SQL2') { 'SQL2' } else { 'SQL' }
+    $vmName = Resolve-ArcBoxVmName -Suffix $suffix
     $securePassword = ConvertTo-SecureString 'JS123!!' -AsPlainText -Force
     $credential = [pscredential]::new('Administrator', $securePassword)
 
