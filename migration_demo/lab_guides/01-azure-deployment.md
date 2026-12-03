@@ -72,6 +72,15 @@ template without deploying it. To inspect every available option, run:
 Get-Help ./migration_demo/azure/scripts/Deploy-MigrationDemo.ps1 -Detailed
 ```
 
+The deployment, resource-group creation, and removal scripts all import the shared
+[`PimOwnerPreflight.psm1`](../azure/scripts/PimOwnerPreflight.psm1) module. Keep the module beside
+the scripts when copying them. New PIM Owner activations retain the eight-hour duration.
+At each preflight, an active Owner schedule with less than two hours remaining is extended
+to expire two hours from the current UTC time. Permanent assignments and schedules with
+at least two hours remaining are unchanged. Extensions honor `-WhatIf` where supported;
+Azure PIM policy failures or approval requirements stop the script rather than silently
+continuing with expiring access. Expiring group assignments must be extended by their owner.
+
 ## Part 2: Monitor deployment
 
 1. Open the resource group and select **Deployments**.

@@ -119,7 +119,7 @@ function Invoke-AzRestJson {
     }
 }
 
-. (Join-Path $PSScriptRoot 'PimOwnerPreflight.ps1')
+Import-Module (Join-Path $PSScriptRoot 'PimOwnerPreflight.psm1') -ErrorAction Stop
 
 function New-PolicyExemption {
     [CmdletBinding(SupportsShouldProcess = $true)]

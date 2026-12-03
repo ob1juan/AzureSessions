@@ -1,4 +1,55 @@
+#Requires -Version 5.1
+
+$ErrorActionPreference = 'Stop'
 $pimOwnerRoleDefinitionGuid = '8e3af657-a8ff-443c-a75c-2fe8c4bcb635'
+
+function Invoke-AzJson {
+    param([Parameter(Mandatory = $true)] [string[]] $Arguments)
+
+    $azCommand = if ($env:OS -eq 'Windows_NT' -and (Get-Command azps.ps1 -ErrorAction SilentlyContinue)) {
+        (Get-Command azps.ps1).Source
+    }
+    else {
+        (Get-Command az -ErrorAction Stop).Source
+    }
+    $output = @(& $azCommand @Arguments --only-show-errors --output json 2>&1)
+    if ($LASTEXITCODE -ne 0) {
+        $details = $output -join [Environment]::NewLine
+        if ($details -match 'InteractionRequired|TokenCreatedWithOutdatedPolicies') {
+            throw "Azure CLI authentication must be refreshed. Run 'az logout', then 'az login', select the original subscription, and rerun this script.`n$details"
+        }
+        throw "Azure CLI command failed: az $($Arguments -join ' ')`n$details"
+    }
+    if (-not [string]::IsNullOrWhiteSpace(($output -join ''))) {
+        return $output | ConvertFrom-Json
+    }
+}
+
+function Invoke-AzCommand {
+    param([Parameter(Mandatory = $true)] [string[]] $Arguments)
+
+    Invoke-AzJson -Arguments $Arguments | Out-Null
+}
+
+function Invoke-AzRestJson {
+    param(
+        [Parameter(Mandatory = $true)] [string] $Method,
+        [Parameter(Mandatory = $true)] [string] $Url,
+        [Parameter(Mandatory = $true)] [string] $Body
+    )
+
+    $bodyPath = Join-Path ([System.IO.Path]::GetTempPath()) "az-rest-$([guid]::NewGuid()).json"
+    try {
+        [System.IO.File]::WriteAllText($bodyPath, $Body, [System.Text.UTF8Encoding]::new($false))
+        return Invoke-AzJson -Arguments @(
+            'rest', '--method', $Method, '--url', $Url,
+            '--body', "@$bodyPath", '--headers', 'Content-Type=application/json'
+        )
+    }
+    finally {
+        Remove-Item -LiteralPath $bodyPath -Force -ErrorAction SilentlyContinue
+    }
+}
 
 function Test-PimTransientAzureCliError {
     param([Parameter(Mandatory = $true)] [string] $Message)
@@ -183,6 +234,107 @@ function Test-PimSubscriptionOwner {
     }).Count -gt 0
 }
 
+function Get-PimOwnerScheduleInstances {
+    param(
+        [Parameter(Mandatory = $true)] [string] $SubscriptionId,
+        [Parameter(Mandatory = $true)] [string] $PrincipalId
+    )
+
+    $subscriptionScope = "/subscriptions/$SubscriptionId"
+    $arguments = @(
+        'rest', '--method', 'get',
+        '--url', "https://management.azure.com$subscriptionScope/providers/Microsoft.Authorization/roleAssignmentScheduleInstances?api-version=2020-10-01",
+        '--url-parameters', "`$filter=assignedTo('$PrincipalId')"
+    )
+    $now = [DateTimeOffset]::UtcNow
+    do {
+        $response = Invoke-PimWithRetry -Operation 'Read active PIM Owner expiration' -ScriptBlock {
+            Invoke-AzJson -Arguments $arguments
+        }
+        $response.value | Where-Object {
+            $_.properties.roleDefinitionId -and
+            $_.properties.roleDefinitionId.EndsWith("/$pimOwnerRoleDefinitionGuid", [System.StringComparison]::OrdinalIgnoreCase) -and
+            ($_.properties.scope -eq $subscriptionScope -or
+                $_.properties.scope -like '/providers/Microsoft.Management/managementGroups/*') -and
+            $_.properties.status -in @('Accepted', 'Granted', 'Provisioned') -and
+            ([string]::IsNullOrWhiteSpace($_.properties.startDateTime) -or
+                [DateTimeOffset] $_.properties.startDateTime -le $now) -and
+            ([string]::IsNullOrWhiteSpace($_.properties.endDateTime) -or
+                [DateTimeOffset] $_.properties.endDateTime -gt $now)
+        }
+        $arguments = @('rest', '--method', 'get', '--url', $response.nextLink)
+    } while (-not [string]::IsNullOrWhiteSpace($response.nextLink))
+}
+
+function Extend-PimOwnerSchedule {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [Parameter(Mandatory = $true)] [object] $Schedule,
+        [Parameter(Mandatory = $true)] [string] $SubscriptionId,
+        [Parameter(Mandatory = $true)] [string] $PrincipalId,
+        [Parameter(Mandatory = $true)] [string] $Justification,
+        [Parameter(Mandatory = $true)] [DateTimeOffset] $EndDateTime
+    )
+
+    if (-not $PSCmdlet.ShouldProcess($Schedule.properties.scope, "Extend PIM Owner expiration to $($EndDateTime.ToString('o'))")) {
+        if ($WhatIfPreference) {
+            return
+        }
+        throw 'Owner extension was cancelled.'
+    }
+    if ($Schedule.properties.principalId -ne $PrincipalId) {
+        throw 'The expiring Owner assignment belongs to a group. Its owner must extend it before this script can continue.'
+    }
+    if ([string]::IsNullOrWhiteSpace($Schedule.properties.roleAssignmentScheduleId)) {
+        throw 'The expiring PIM Owner assignment has no roleAssignmentScheduleId to extend.'
+    }
+
+    $requestId = [guid]::NewGuid().ToString()
+    $requestUrl = "https://management.azure.com$($Schedule.properties.scope)/providers/Microsoft.Authorization/roleAssignmentScheduleRequests/$requestId`?api-version=2020-10-01"
+    $requestBody = @{
+        properties = @{
+            principalId                    = $PrincipalId
+            roleDefinitionId               = $Schedule.properties.roleDefinitionId
+            requestType                    = 'SelfExtend'
+            targetRoleAssignmentScheduleId = $Schedule.properties.roleAssignmentScheduleId
+            justification                  = $Justification
+            scheduleInfo                   = @{
+                expiration = @{
+                    type        = 'AfterDateTime'
+                    endDateTime = $EndDateTime.ToString('o')
+                }
+            }
+        }
+    } | ConvertTo-Json -Depth 10 -Compress
+
+    $extension = Invoke-PimWithRetry -Operation 'Extend PIM Owner assignment' -ScriptBlock {
+        Invoke-AzRestJson -Method 'put' -Url $requestUrl -Body $requestBody
+    }
+    for ($attempt = 1; $attempt -le 120; $attempt++) {
+        $status = $extension.properties.status
+        if ($status -in @('Denied', 'Failed', 'Canceled', 'Revoked', 'TimedOut', 'PendingApproval', 'PendingAdminDecision', 'AdminDenied', 'Invalid', 'FailedAsResourceIsLocked')) {
+            throw "PIM Owner extension request '$requestId' cannot complete automatically. Status: '$status'."
+        }
+        if ($status -in @('Granted', 'Provisioned')) {
+            $updatedSchedules = @(Get-PimOwnerScheduleInstances -SubscriptionId $SubscriptionId -PrincipalId $PrincipalId)
+            $extended = @($updatedSchedules | Where-Object {
+                $_.properties.roleAssignmentScheduleId -eq $Schedule.properties.roleAssignmentScheduleId -and
+                ([string]::IsNullOrWhiteSpace($_.properties.endDateTime) -or
+                    [DateTimeOffset] $_.properties.endDateTime -ge $EndDateTime)
+            })
+            if ($extended.Count -gt 0) {
+                Write-Host "PIM Owner expiration extended to $($EndDateTime.ToString('o'))."
+                return
+            }
+        }
+        Start-Sleep -Seconds 5
+        $extension = Invoke-PimWithRetry -Operation 'Read PIM Owner extension status' -ScriptBlock {
+            Invoke-AzJson -Arguments @('rest', '--method', 'get', '--url', $requestUrl)
+        }
+    }
+    throw "PIM Owner extension request '$requestId' did not become effective within 10 minutes. Last status: '$($extension.properties.status)'."
+}
+
 function Assert-PimSubscriptionOwner {
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
@@ -196,6 +348,16 @@ function Assert-PimSubscriptionOwner {
     }
 
     if (Test-PimSubscriptionOwner -SubscriptionId $Account.id -PrincipalId $principal.id) {
+        $schedules = @(Get-PimOwnerScheduleInstances -SubscriptionId $Account.id -PrincipalId $principal.id)
+        $permanentSchedules = @($schedules | Where-Object { [string]::IsNullOrWhiteSpace($_.properties.endDateTime) })
+        if ($schedules.Count -gt 0 -and $permanentSchedules.Count -eq 0) {
+            $schedule = $schedules | Sort-Object { [DateTimeOffset] $_.properties.endDateTime } -Descending | Select-Object -First 1
+            $minimumExpiration = [DateTimeOffset]::UtcNow.AddHours(2)
+            if ([DateTimeOffset] $schedule.properties.endDateTime -lt $minimumExpiration) {
+                Extend-PimOwnerSchedule -Schedule $schedule -SubscriptionId $Account.id `
+                    -PrincipalId $principal.id -Justification $Justification -EndDateTime $minimumExpiration
+            }
+        }
         Write-Host "Subscription Owner access confirmed for '$($principal.userPrincipalName)'."
         return
     }
@@ -324,3 +486,5 @@ function Assert-PimSubscriptionOwner {
 
     throw "PIM Owner activation request '$requestId' did not become effective within 10 minutes. Last status: '$($activation.properties.status)'."
 }
+
+Export-ModuleMember -Function Assert-PimSubscriptionOwner

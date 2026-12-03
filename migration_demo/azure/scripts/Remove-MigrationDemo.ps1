@@ -82,30 +82,7 @@ function Invoke-AzCommand {
     }
 }
 
-function Invoke-AzRestJson {
-    param(
-        [Parameter(Mandatory = $true)] [string] $Method,
-        [Parameter(Mandatory = $true)] [string] $Url,
-        [Parameter(Mandatory = $true)] [string] $Body
-    )
-
-    $bodyPath = Join-Path ([System.IO.Path]::GetTempPath()) "az-rest-$([guid]::NewGuid()).json"
-    try {
-        [System.IO.File]::WriteAllText($bodyPath, $Body, [System.Text.UTF8Encoding]::new($false))
-        return Invoke-AzJson -Arguments @(
-            'rest',
-            '--method', $Method,
-            '--url', $Url,
-            '--body', "@$bodyPath",
-            '--headers', 'Content-Type=application/json'
-        )
-    }
-    finally {
-        Remove-Item -LiteralPath $bodyPath -Force -ErrorAction SilentlyContinue
-    }
-}
-
-. (Join-Path $PSScriptRoot 'PimOwnerPreflight.ps1')
+Import-Module (Join-Path $PSScriptRoot 'PimOwnerPreflight.psm1') -ErrorAction Stop
 
 function Get-MigrationDemoResources {
     @(Invoke-AzJson -Arguments @(
