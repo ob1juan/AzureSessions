@@ -83,6 +83,25 @@ The template defaults resource deployment to Central US because Azure Migrate is
 
 The template registers required subscription features through Azure Resource Manager before creating network resources. The Azure CLI fallback is available at `migration_demo/azure/scripts/Register-DeploymentPrerequisites.sh` for manual deployments.
 
+To deploy from the command line, use the PowerShell wrapper:
+
+```powershell
+az login
+./migration_demo/azure/scripts/Deploy-MigrationDemo.ps1 `
+    -Subscription '<subscription-name-or-id>' `
+    -ResourceGroupName MigrationDemo `
+    -Location centralus `
+    -NamingPrefix MigDem `
+    -MigrateProjectName Migration-Test `
+    -SqlServerEdition Developer
+```
+
+The script checks and activates PIM Owner access, prepares the resource group and applicable policy
+exemptions, and then deploys the ARM template. It exposes every template option as a parameter; run
+`Get-Help ./migration_demo/azure/scripts/Deploy-MigrationDemo.ps1 -Detailed` for the full list. Boolean
+parameters use PowerShell syntax such as `-DeployBastion:$false`. Add `-ValidateOnly` to run ARM
+validation without deploying the template resources.
+
 The deployment includes a Standard Virtual WAN hub, Virtual WAN VPN gateway, and Azure Firewall Standard. These resources accrue hourly charges; delete the demo resource group when the lab is complete.
 
 ## Demo Usage Summary

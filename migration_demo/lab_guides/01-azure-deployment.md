@@ -37,7 +37,7 @@ Deploy the migration demo infrastructure from the Azure portal, validate the dep
    - **Bastion SKU:** use **Basic** unless the lab owner specifies another SKU.
    - **SQL Server edition:** use **Developer** for the demo unless a licensed edition is required.
    - **Virtual hub address prefix:** leave `10.20.0.0/23` unless it overlaps another connected network.
-   - **VPN shared key:** optionally provide a secure lab-specific IPsec key. Leave it empty to use the deployment-specific generated value; never record it in the lab guide.
+   - **VPN shared key:** the template generates a deployment-specific IPsec key automatically, stores it in Key Vault, and does not expose it as a parameter.
    - **GitHub account, repository, path, and branch:** verify that they point to the source artifacts for this environment.
 
    ![Enter the migration demo deployment parameters.](images/16-template-info.png)
@@ -47,6 +47,30 @@ Deploy the migration demo infrastructure from the Azure portal, validate the dep
    ![Review the deployment configuration.](images/17-validation.png)
 
 8. Resolve any validation errors, review the estimated resources and terms, and select **Create**.
+
+### Command-line alternative
+
+Run the deployment wrapper from the repository root:
+
+```powershell
+az login
+./migration_demo/azure/scripts/Deploy-MigrationDemo.ps1 `
+    -Subscription '<subscription-name-or-id>' `
+    -ResourceGroupName MigrationDemo `
+    -Location centralus `
+    -NamingPrefix MigDem `
+    -MigrateProjectName Migration-Test `
+    -DeployBastion:$true `
+    -SqlServerEdition Developer
+```
+
+The wrapper activates PIM Owner when needed, prepares the resource group, creates applicable policy
+exemptions, and then calls `az deployment group create`. Add `-ValidateOnly` to validate the ARM
+template without deploying it. To inspect every available option, run:
+
+```powershell
+Get-Help ./migration_demo/azure/scripts/Deploy-MigrationDemo.ps1 -Detailed
+```
 
 ## Part 2: Monitor deployment
 
